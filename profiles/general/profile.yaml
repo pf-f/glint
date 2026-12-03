@@ -1,0 +1,18 @@
+id: general
+name: 通用工作台
+icon: sparkles
+version: 1.0.0
+description: 日常问答、方案讨论、文档整理与杂项文件处理。
+environment: { showPicker: false }
+workspaceDefaults:
+  defaultPanels: [files, preview]
+  defaultPermission: workspace_auto
+  starters:
+    - title: 梳理当前文件夹内容
+      prompt: 请浏览当前目录结构，总结这里有哪些关键文件以及它们的用途。
+      titleEn: Explore this folder
+      promptEn: Review the folder structure and summarize the key files and their purpose.
+    - title: 整理文档与提纲
+      prompt: 请阅读目录中的笔记材料，整理成结构清晰的提纲。
+      titleEn: Draft an outline
+      promptEn: Read the notes in this folder and turn them into a structured outline.

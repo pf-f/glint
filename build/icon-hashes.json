@@ -1,0 +1,9 @@
+{
+  "build/mark.svg": "b45dbe1edf173db6d034727c05c7c4c2b00c49d3f23601682deae1aee2e971a8",
+  "scripts/icon.py": "30f17bf30ca2ed385303a9e648181b11a3f5e4e12f06b13e61ac770cb302f703",
+  "build/icon.icns": "11c2c3361ff048992455a8c81b03781a2083a80a8277cf3d85b95aa7535b6fc1",
+  "build/icon.ico": "e5c00086bfc7a636e7808f444bfd84528351e6c7c92e05053a1ba8781115b6bf",
+  "build/tray.png": "8aa75c7adf71a89292a6c95a19339adebd11a035fe7393a67161b4c9617b1165",
+  "build/tray@2x.png": "55fc61842be9125266c7983b5a6104b03f7ddf0804f282fa92942b1227b63031",
+  "packages/web/src/assets/glint-mark.png": "2e328cae9c8cc4fc0b4f2d99a18899bec4399c2959658f3cc17ab5b4a1345afb"
+}

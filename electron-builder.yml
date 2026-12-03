@@ -1,0 +1,42 @@
+appId: app.glint.desktop
+productName: Glint
+directories:
+  app: dist/app
+  output: release
+electronDist: node_modules/electron/dist
+asar: true
+npmRebuild: false
+files:
+  - main.cjs
+  - preload.cjs
+  - package.json
+  - web/**/*
+  - "!**/node_modules/**/*"
+  - "!runtime/**"
+extraResources:
+  - from: dist/app/runtime
+    to: runtime
+  - from: dist/app/runtime/node_modules/node-pty
+    to: runtime/node_modules/node-pty
+afterPack: ./scripts/verify-packaged-pty.cjs
+mac:
+  icon: build/icon.icns
+  category: public.app-category.productivity
+  identity: "-"
+  target:
+    - target: dmg
+      arch: [arm64]
+artifactName: "${productName}-${version}-${arch}.${ext}"
+win:
+  artifactName: "Glint-Setup-${version}-${arch}.${ext}"
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch: [x64]
+nsis:
+  useZip: true
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Glint

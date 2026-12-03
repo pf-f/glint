@@ -1,0 +1,9 @@
+{
+  "name": "@glint/protocol",
+  "license": "Apache-2.0",
+  "version": "1.7.1",
+  "private": true,
+  "type": "module",
+  "description": "Glint task and provider contracts",
+  "exports": "./src/tasks.ts"
+}

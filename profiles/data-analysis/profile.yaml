@@ -1,0 +1,30 @@
+id: data-analysis
+name: 数据与生信分析
+icon: microscope
+version: 1.0.0
+description: 使用执行机的 Python 或 R 进行表格与矩阵质控、统计建模和可复现出图。
+skillsDir: skills
+environment:
+  showPicker: true
+  ecosystems: [conda, uv, system]
+  languages: [python, r]
+workspaceDefaults:
+  defaultPanels: [preview, files, terminal]
+  defaultPermission: workspace_auto
+  suggestProtectedDirs: [raw, raw_data, fastq]
+  starters:
+    - title: 数据集体检与样本核对
+      prompt: 请核对输入表或矩阵与样本元数据的编号，检查缺失值、重复项及基本分布。
+      titleEn: Check sample alignment
+      promptEn: Check sample IDs against the metadata, and report missing values, duplicates, and distributions.
+    - title: 探索性统计分析与出图
+      prompt: 请使用所选计算环境进行质控和探索性分析，将图表、汇总表和可复跑脚本保存到 outputs/。
+      titleEn: Explore and plot the data
+      promptEn: Use the selected environment for quality checks and exploratory analysis. Save plots, summary tables, and reproducible scripts in outputs/.
+mcpServers:
+  - name: jupyter-kernel
+    label: Jupyter 持久内核
+    command: jupyter-mcp-server
+    args: []
+    transport: stdio
+    enabledByDefault: false

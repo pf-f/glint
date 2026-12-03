@@ -1,0 +1,52 @@
+{
+  "name": "glint",
+  "license": "Apache-2.0",
+  "version": "1.7.1",
+  "description": "Private multi-assistant desktop workspace",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "pnpm build && electron dist/app",
+    "build:installer": "node scripts/package-target.mjs",
+    "test": "node --import tsx --test --test-concurrency=2 tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "csv-parse": "7.0.3",
+    "dompurify": "3.5.0",
+    "flatbuffers": "25.9.23",
+    "highlight.js": "11.12.0",
+    "katex": "0.19.1",
+    "lucide-react": "1.83.0",
+    "marked": "18.3.0",
+    "mermaid": "12.4.0",
+    "node-pty": "1.1.0",
+    "pdfjs-dist": "6.5.438",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "ws": "8.23.1",
+    "yaml": "2.9.1",
+    "zod": "4.6.7",
+    "zustand": "5.1.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@types/katex": "0.16.8",
+    "@types/node": "24.10.1",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@types/ws": "8.18.2",
+    "@vitejs/plugin-react": "6.3.0",
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "node-pty-linux-bundle": "npm:node-pty@1.2.0-beta.18",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "vite": "8.4.0"
+  }
+}

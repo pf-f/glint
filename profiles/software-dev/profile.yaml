@@ -1,0 +1,19 @@
+id: software-dev
+name: 软件开发
+icon: code-2
+version: 1.0.0
+description: 前后端工程、脚本编写与重构调试。
+skillsDir: skills
+environment: { showPicker: false }
+workspaceDefaults:
+  defaultPanels: [diff, terminal, files]
+  defaultPermission: workspace_auto
+  starters:
+    - title: 阅读架构并定位问题
+      prompt: 请先梳理项目的模块结构与构建命令，然后等我描述具体需求。
+      titleEn: Understand the architecture
+      promptEn: Identify the project modules and build commands, then wait for my requirements.
+    - title: 审查当前未提交改动
+      prompt: 请审查当前改动，指出边界问题、类型隐患和可简化的写法。
+      titleEn: Review pending changes
+      promptEn: Review pending changes for edge cases, type errors, and unnecessary complexity.

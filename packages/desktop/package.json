@@ -1,0 +1,11 @@
+{
+  "name": "@glint/desktop",
+  "license": "Apache-2.0",
+  "version": "1.7.1",
+  "private": true,
+  "type": "module",
+  "description": "Glint desktop shell",
+  "scripts": {
+    "build:installer": "pnpm -w build:installer"
+  }
+}

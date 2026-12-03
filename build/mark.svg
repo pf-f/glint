@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="4 4 192 192" role="img" aria-label="Glint">
+  <title>Glint</title>
+  <rect x="4" y="4" width="192" height="192" rx="44" fill="#0F0F10"/>
+  <g>
+    <path d="M141.3 85A44 44 0 1 1 115 58.7" fill="none" stroke="#F5F3EE" stroke-width="12" stroke-linecap="round"/>
+    <path d="M0-60C4-20 20-4 60 0C20 4 4 20 0 60C-4 20-20 4-60 0C-20-4-4-20 0-60Z" transform="translate(134 66) scale(.24)" fill="#FF5B2E"/>
+  </g>
+</svg>

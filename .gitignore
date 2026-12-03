@@ -1,0 +1,39 @@
+# Private research, QA receipts and local agent instructions
+/.agents/
+/AGENTS.md
+/HANDOFF.md
+/04_MacBook开发交接/
+/source/
+/docs/*
+!/docs/images/
+/docs/images/*
+!/docs/images/workspace.png
+
+# Dependencies, packages and scratch builds
+node_modules/
+dist/
+/release/
+/.glint-build/
+/build/Glint.iconset/
+test-results/
+playwright-report/
+.ruff_cache/
+__pycache__/
+.DS_Store
+*.tsbuildinfo
+
+# Application state, credentials and local distributions
+.glint/
+.env
+.env.*
+!.env.example
+*.sqlite*
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+*.bundle
+*.dmg
+*.exe
+*.zip

@@ -1,0 +1,9 @@
+{
+  "name": "@glint/core",
+  "license": "Apache-2.0",
+  "version": "1.7.1",
+  "private": true,
+  "type": "module",
+  "description": "Glint frozen handoff material",
+  "exports": "./src/handoff.ts"
+}
