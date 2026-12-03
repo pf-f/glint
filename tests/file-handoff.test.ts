@@ -10,7 +10,6 @@ import type { TaskAdapter } from "../packages/protocol/src/tasks.ts";
 
 test("resuming a branch compares the Host's last observation across restart and sends the exact preview once", async t => {
   const root = await mkdtemp(join(tmpdir(),"glint-file-history-"));
-  t.after(() => rm(root,{recursive:true,force:true}));
   const cwd = join(root,"project");
   await mkdir(cwd);
   const sample = join(cwd,"sample.csv"), restored = join(cwd,"restore.txt"), removed = join(cwd,"deleted.txt");
@@ -41,7 +40,7 @@ test("resuming a branch compares the Host's last observation across restart and 
     changedFiles:() => ["sample.csv",".env"],
   });
   let svc = start();
-  t.after(() => svc.close());
+  t.after(async () => { svc.close(); await rm(root,{recursive:true,force:true}); });
   const {task,segment} = await svc.call("task.create",{cwd,providerId:"codex",modelId:"A",permissionMode:"workspace_auto",initialPrompt:"first"});
   const preview = async (model:string,extra:Record<string,unknown>={}) =>
     svc.call("handoff.preparePreview",{taskId:task.id,toProviderId:"codex",toModelId:model,...extra});

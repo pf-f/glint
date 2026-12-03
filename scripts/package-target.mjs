@@ -1,9 +1,10 @@
 import { build, Platform, Arch } from "electron-builder";
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parse } from "yaml";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -28,7 +29,7 @@ if (native) {
 } else {
   const require = createRequire(import.meta.url);
   const local = createRequire(require.resolve("electron/package.json"));
-  const { downloadArtifact } = await import(local.resolve("@electron/get"));
+  const { downloadArtifact } = await import(pathToFileURL(local.resolve("@electron/get")).href);
   config.electronDist = await downloadArtifact({
     artifactName: "electron", version: local("./package.json").version,
     checksums: local("./checksums.json"), platform, arch,
@@ -37,4 +38,13 @@ if (native) {
 const targets = platform === "darwin"
   ? Platform.MAC.createTarget(["dmg", "zip"], Arch[arch])
   : Platform.WINDOWS.createTarget(["nsis"], Arch.x64);
-await build({ projectDir: root, config, targets });
+// Passing the complete object merges it with the auto-discovered YAML and
+// appends its extraResources twice. A config path selects one source only.
+const temp = await mkdtemp(path.join(tmpdir(), "glint-package-"));
+try {
+  const file = path.join(temp, "builder.json");
+  await writeFile(file, JSON.stringify(config));
+  await build({ projectDir: root, config: file, targets });
+} finally {
+  await rm(temp, { recursive: true, force: true });
+}

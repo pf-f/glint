@@ -170,6 +170,7 @@ export async function inspect(
   root: string,
   rel: string,
   saveTo?: string,
+  preserveMode = false,
 ): Promise<Entry | null> {
   const file = join(root, safeRel(rel)),
     parent = posix.dirname(rel);
@@ -217,6 +218,7 @@ export async function inspect(
         !identity(before, byName)
       )
         throw error("STALE", "快照读取期间文件已变化，请重试。");
+      if (out && preserveMode) await out.chmod(before.mode & 0o777);
       if (out) await out.sync();
       return { size: pos, hash: h.digest("hex"), mode: before.mode & 0o777 };
     } finally {

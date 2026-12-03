@@ -22,14 +22,19 @@ export function windowsLoopbackProxy(raw: string) {
 
 const script = String.raw`$ErrorActionPreference='Stop'
 $v=Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
-if(!$v.ProxyEnable -or $v.AutoConfigURL){exit 0}
-Write-Output ([string]$v.ProxyServer)`;
+if($v.AutoConfigURL){Write-Output 'pac';exit 0}
+if(!$v.ProxyEnable){Write-Output 'disabled';exit 0}
+Write-Output ('enabled:' + [string]$v.ProxyServer)`;
 // Check the TCP listener in the same user session. Reading system metadata
 // requires no firewall, registry, user permission or account changes.
 const listener = String.raw`$ErrorActionPreference='Stop'
 $port=[int]$env:GLINT_PROXY_LOOKUP_PORT
-(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue).LocalAddress | ForEach-Object {Write-Output $_}`;
-export async function windowsProxyForProvider(env: NodeJS.ProcessEnv) {
+[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object Port -eq $port | ForEach-Object {Write-Output $_.Address.ToString()}`;
+const unsupported = () => fail(
+  "Windows 代理设置无法确认为单一回环代理，已停止启动助理。",
+  "ERR_PROVIDER_PROXY",
+);
+async function read(source: string, extra: Record<string, string> = {}) {
   const powershell = join(
     process.env.SystemRoot || "C:\\Windows",
     "System32",
@@ -37,8 +42,8 @@ export async function windowsProxyForProvider(env: NodeJS.ProcessEnv) {
     "v1.0",
     "powershell.exe",
   );
-  const read = async (source: string, extra: Record<string, string> = {}) =>
-    (
+  try {
+    return (
       await exec(
         powershell,
         [
@@ -49,37 +54,54 @@ export async function windowsProxyForProvider(env: NodeJS.ProcessEnv) {
         ],
         {
           windowsHide: true,
-          timeout: 6000,
+          timeout: 15000,
           maxBuffer: 8192,
           env: { ...process.env, ...extra },
         },
       )
     ).stdout.trim();
+  } catch {
+    throw fail(
+      "未能核实 Windows 当前用户的代理设置或监听状态，已停止启动助理，请稍后重试。",
+      "ERR_PROVIDER_PROXY",
+    );
+  }
+}
+
+// Only a successful, explicit disabled result permits a direct launch.
+// Concurrent members can share the same read, never a previous result.
+let settings: Promise<string | undefined> | undefined;
+export function readWindowsProxySettings() {
+  return settings ??= read(script).then((value) => {
+    if (value === "disabled") return undefined;
+    const server = /^enabled:(.+)$/.exec(value)?.[1]?.trim();
+    if (!server) throw unsupported();
+    return server;
+  }).finally(() => { settings = undefined; });
+}
+
+export async function windowsProxyForProvider(env: NodeJS.ProcessEnv) {
   const explicit = [
     env.HTTPS_PROXY ?? env.https_proxy,
     env.HTTP_PROXY ?? env.http_proxy,
     env.ALL_PROXY ?? env.all_proxy,
   ].filter((v): v is string => !!v);
-  let raw: string;
-  if (explicit.length) {
-    if (new Set(explicit).size !== 1) return undefined;
-    raw = explicit[0]!;
-  } else {
-    raw = await read(script).catch(() => "");
-  }
-  if (!raw) return undefined;
+  if (new Set(explicit).size > 1) throw unsupported();
+  let raw = explicit[0] ?? await readWindowsProxySettings();
+  if (raw === undefined) return undefined;
   // WinINet can express distinct proxies; use one only when HTTP and HTTPS
   // explicitly identify the same listener.
   if (raw.includes("=")) {
-    const pairs = Object.fromEntries(
-      raw.split(";").map((pair) => pair.split("=")),
-    );
+    const entries = raw.split(";").filter(Boolean).map((pair) => pair.split("="));
+    if (entries.some(pair => pair.length !== 2) ||
+        new Set(entries.map(pair => pair[0])).size !== entries.length) throw unsupported();
+    const pairs = Object.fromEntries(entries);
     if (!pairs.http || !pairs.https || pairs.http !== pairs.https)
-      return undefined;
-    raw = pairs.http;
+      throw unsupported();
+    raw = String(pairs.http);
   }
   const endpoint = windowsLoopbackProxy(raw);
-  if (!endpoint) return undefined;
+  if (!endpoint) throw unsupported();
   const parsed = new URL(endpoint),
     address = parsed.hostname.replace(/^\[|\]$/g, "");
   const port = endpoint.slice(endpoint.lastIndexOf(":") + 1);

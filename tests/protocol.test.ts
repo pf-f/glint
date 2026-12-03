@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   mkdtemp,
@@ -26,7 +26,9 @@ test(
       cwd = join(root, "work"),
       state = join(root, "state");
     await mkdir(cwd);
-    await writeFile(join(cwd, "test.png"), "test-media-content");
+    const media = join(cwd, "media");
+    await mkdir(media);
+    await writeFile(join(media, "test.png"), "test-media-content");
     const svc = createTaskService({
       dataDir: state,
       adapter: {
@@ -81,7 +83,16 @@ test(
       lock.tokenFingerprint,
       createHash("sha256").update(token).digest("hex"),
     );
-    assert.equal((await stat(join(state, "auth-token"))).mode & 0o777, 0o600);
+    if (process.platform === "win32") {
+      // Check the user profile ACL instead of the synthesized POSIX mode.
+      execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        `$ErrorActionPreference='Stop'
+        $acl = [IO.File]::GetAccessControl('auth-token')
+        foreach ($ace in $acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])) {
+          if ($ace.AccessControlType -eq 'Allow' -and ($ace.FileSystemRights -band 1) -and
+              $ace.IdentityReference.Value -in 'S-1-1-0','S-1-5-11','S-1-5-32-545') { exit 1 }
+        }`], {cwd:state, windowsHide:true});
+    } else assert.equal((await stat(join(state, "auth-token"))).mode & 0o777, 0o600);
     const endpoint = "ws://127.0.0.1:" + lock.port + "/rpc";
     const denied = new WebSocket(endpoint);
     await once(denied, "open");
@@ -150,7 +161,7 @@ test(
     ).result;
     assert.equal(seen.attentionState, "idle");
     const preview = (
-      await call("fs.readFilePreview", { taskId: task.id, path: "test.png" })
+      await call("fs.readFilePreview", { taskId: task.id, path: "media/test.png" })
     ).result;
     const response = await fetch(preview.rawUrl, {
       headers: { Range: "bytes=5-9" },
@@ -173,9 +184,12 @@ test(
         .status,
       416,
     );
-    await rm(join(cwd, "test.png"));
-    await writeFile(join(root, "outside.png"), "private");
-    await symlink(join(root, "outside.png"), join(cwd, "test.png"));
+    await rm(join(media, "test.png"));
+    await writeFile(join(root, "test.png"), "private");
+    if (process.platform === "win32") {
+      await rm(media, {recursive:true});
+      await symlink(root, media, "junction");
+    } else await symlink(join(root, "test.png"), join(media, "test.png"));
     assert.ok((await fetch(preview.rawUrl)).status >= 400);
     assert.equal(
       (await call("system.shutdown", { stopRunningTasks: false })).result

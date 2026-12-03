@@ -39,7 +39,7 @@ test("CSV pages, quoted records, whole-table sorting, file isolation and plain f
       changes.files.map((v: any) => v.path),
       ["t.csv"],
     );
-    await symlink(privateDir, path.join(cwd, "external"));
+    await symlink(privateDir, path.join(cwd, "external"), "junction");
     await assert.rejects(
       fs.call("fs.listDir", { taskId: "a", dirPath: "external" }),
       /OUTSIDE/,

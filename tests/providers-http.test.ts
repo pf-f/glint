@@ -4,6 +4,26 @@ import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { stdioRpc } from "../packages/daemon/src/providers/rpc.ts";
 
+test("an initialization disconnect preserves a fatal Windows access denial, never warning text or paths", async () => {
+  for (const denied of [true, false]) {
+    const stderr = "WARNING: private-dir (os error 5)\r\n" +
+      (denied ? "Error: 拒绝访问。 (os error 5)" : "Error: other failure");
+    const script = `process.stdin.once('data', () => { console.error(${JSON.stringify(stderr)}); process.exit(1) })`;
+    const rpc = stdioRpc(process.execPath, ["-e", script], process.cwd(),
+      process.env, async () => {}, () => {});
+    try {
+      await assert.rejects(rpc.call("initialize", {}), (error: any) => {
+        assert.equal(error.code, "ERR_PROVIDER_DISCONNECTED");
+        assert.equal(error.windowsAccessDenied === true, denied && process.platform === "win32");
+        assert.ok(!(error.message + JSON.stringify(error)).includes("private-dir"));
+        return true;
+      });
+    } finally {
+      await rpc.close();
+    }
+  }
+});
+
 test("ACP preserves the local service error marker without exposing vendor error data", async () => {
   const script = `
     require('node:readline').createInterface({ input: process.stdin }).on('line', line => {

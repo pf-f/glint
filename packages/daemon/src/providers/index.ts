@@ -312,7 +312,8 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
         });
       throw e;
     } finally {
-      await rm(cwd, { recursive: true, force: true });
+      // Windows CLI helpers may briefly retain their parent's working directory.
+      await rm(cwd, { recursive: true, force: true, maxRetries: process.platform === "win32" ? 8 : 0 });
     }
   }
   function models(id: Provider, force = false) {

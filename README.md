@@ -53,6 +53,8 @@ Glint 在执行机保存任务记录。发送时，选中的助理会收到提�
 
 ## 平台与许可
 
-当前版本已在 Apple Silicon Mac 上验证。Windows x64 正在实机验收，使用代理时的严格隔离与并行任务仍需复验。Linux 可用作 SSH 执行机。
+当前版本已在 Apple Silicon Mac 上验证。Linux 可用作 SSH 执行机。
+
+Windows x64 的 1.7.0 修复版已实测普通文件读写、可信并行和升级恢复。使用代理时，严格目录保护下的助理会话仍可能无法启动。1.7.1 已合入修复，安装版待 Windows 实机复验。
 
 Glint 采用 [Apache License 2.0](LICENSE)。构建、测试和提交说明见 [贡献指南](CONTRIBUTING.md)。

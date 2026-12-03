@@ -66,6 +66,10 @@ export function stdioRpc(
     closed = true;
     const reason = stderr ? nativeError(stderr) : Error("助理进程已退出。");
     const err = fail(reason.message, "ERR_PROVIDER_DISCONNECTED", "unknown");
+    // CLI startup warnings can also contain OS error 5. Preserve only a
+    // fatal access-denied marker, never native diagnostics or personal paths.
+    if (process.platform === "win32" && /^Error:[^\r\n]*\(os error 5\)\s*$/im.test(stderr))
+      Object.assign(err, { windowsAccessDenied: true });
     for (const v of pending.values()) v.reject(err);
     pending.clear();
     onExit(err);

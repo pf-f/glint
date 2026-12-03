@@ -2,6 +2,7 @@ import loadMermaid from "virtual:glint-mermaid";
 import React, { useEffect, useRef } from "react";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
+import { localDriveUrl, markdownFile } from "./markdownFiles.ts";
 let sequence = 0;
 export default function Markdown({ text, cwd, previousCwd, onFile }) {
   const root = useRef(null),
@@ -10,7 +11,12 @@ export default function Markdown({ text, cwd, previousCwd, onFile }) {
   useEffect(() => {
     const node = root.current;
     let active = true;
-    const parsed = marked.parse(text, { async: false, gfm: true });
+    const parsed = marked.parse(text, {
+      async: false, gfm: true,
+      walkTokens(token) {
+        if (token.type === "link") token.href = localDriveUrl(token.href);
+      },
+    });
     const fragment = DOMPurify.sanitize(parsed, {
       RETURN_DOM_FRAGMENT: true,
       ALLOWED_URI_REGEXP:
@@ -38,25 +44,14 @@ export default function Markdown({ text, cwd, previousCwd, onFile }) {
       if (!/^https?:\/\//i.test(url)) {
         a.removeAttribute("href");
         if (!url || url.startsWith("#") || !cwd || !openFile.current) return;
-        try {
-          const resolved = new URL(
-            url,
-            "file://" + encodeURI(cwd.replace(/\/$/, "") + "/"),
-          );
-          if (resolved.protocol !== "file:" || resolved.hostname) return;
-          let path = decodeURIComponent(resolved.pathname);
-          if (previousCwd && path.startsWith(previousCwd + "/"))
-            path = cwd + path.slice(previousCwd.length);
-          if (path === cwd || !path.startsWith(cwd + "/")) return;
-          a.setAttribute("href", "#");
-          a.title = path;
-          a.addEventListener("click", (e) => {
-            e.preventDefault();
-            openFile.current?.(path);
-          });
-        } catch {
-          /* Unsupported link syntax is displayed as text. */
-        }
+        const path = markdownFile(url, cwd, previousCwd);
+        if (!path) return;
+        a.setAttribute("href", "#");
+        a.title = path;
+        a.addEventListener("click", (e) => {
+          e.preventDefault();
+          openFile.current?.(path);
+        });
       } else {
         a.target = "_blank";
         a.rel = "noopener noreferrer";

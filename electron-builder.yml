@@ -16,6 +16,7 @@ files:
 extraResources:
   - from: dist/app/runtime
     to: runtime
+    filter: ["**/*", "!node_modules/node-pty/**/*"]
   - from: dist/app/runtime/node_modules/node-pty
     to: runtime/node_modules/node-pty
 afterPack: ./scripts/verify-packaged-pty.cjs

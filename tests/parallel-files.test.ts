@@ -86,7 +86,9 @@ test("plain folders prepare isolated same-version inputs, hidden project files a
   await mkdir(join(f.root, "node_modules"));
   await writeFile(join(f.root, "node_modules", "dep"), "omitted");
   await writeFile(join(f.root, "report"), "before");
-  await symlink(join(f.root, "report"), join(f.root, "link"));
+  if (process.platform === "win32")
+    await symlink(join(f.root, "raw"), join(f.root, "link"), "junction");
+  else await symlink(join(f.root, "report"), join(f.root, "link"));
   const m = await f.prepare(["raw"]);
   assert.equal(m.git, false);
   assert.equal(m.filesCount, 3);
@@ -270,7 +272,10 @@ test("binary rename, delete, executable-mode change, new nested file and save-as
   const g = await f.prepare(),
     c = g.branches[0].cwd;
   await rename(join(c, "old.bin"), join(c, "new.bin"));
-  await chmod(join(c, "script"), 0o755);
+  // Windows has no POSIX executable bit. Keep a real change on this path for
+  // the stale-preview, selection, and undo checks.
+  if (process.platform === "win32") await writeFile(join(c, "script"), "run changed\n");
+  else await chmod(join(c, "script"), 0o755);
   await rm(join(c, "remove.txt"));
   await mkdir(join(c, "sub"));
   await writeFile(join(c, "sub/out"), "result");
@@ -307,7 +312,8 @@ test("binary rename, delete, executable-mode change, new nested file and save-as
     Buffer.from([0, 65]),
   );
   assert.equal(await f.read("published/out"), "result");
-  assert.equal((await stat(join(f.root, "script"))).mode & 0o111, 0o111);
+  if (process.platform === "win32") assert.equal(await f.read("script"), "run changed\n");
+  else assert.equal((await stat(join(f.root, "script"))).mode & 0o111, 0o111);
   await f.files.undo({
     groupId: "group",
     requestId: "undo",
@@ -316,6 +322,7 @@ test("binary rename, delete, executable-mode change, new nested file and save-as
   assert.ok(await lstat(join(f.root, "old.bin")));
   assert.equal(await lstat(join(f.root, "published")).catch(() => null), null);
   assert.equal(await f.read("remove.txt"), "remove");
+  assert.equal(await f.read("script"), "run\n");
   assert.equal((await stat(join(f.root, "script"))).mode & 0o111, 0);
 });
 test("selections cannot escape, target protected paths, replace aliases or silently drop intervening changes", async (t) => {
@@ -341,7 +348,7 @@ test("selections cannot escape, target protected paths, replace aliases or silen
     "file:stream",
   ])
     await assert.rejects(apply(target, "no" + target));
-  await symlink(f.tmp, join(f.root, "alias"));
+  await symlink(f.tmp, join(f.root, "alias"), "junction");
   await assert.rejects(apply("alias/z", "link"));
   assert.equal(await lstat(join(f.tmp, "z")).catch(() => null), null);
   await link(join(f.root, "memo"), join(f.tmp, "other"));

@@ -4,6 +4,8 @@ import { execFileSync } from "node:child_process";
 import {
   mkdtemp,
   mkdir,
+  chmod,
+  stat,
   readFile,
   realpath,
   rm,
@@ -29,7 +31,12 @@ async function fixture(t: { after(fn: () => unknown): void }) {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), "glint-worktrees-")),
   );
-  t.after(() => rm(root, { recursive: true, force: true }));
+  // SQLite and ConPTY keep handles open. Release them before removing their cwd.
+  const cleanup: (() => void)[] = [];
+  t.after(async () => {
+    for (const close of cleanup) close();
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
   const a = join(root, "original"),
     b = join(root, "alternate");
   await mkdir(a);
@@ -51,7 +58,7 @@ async function fixture(t: { after(fn: () => unknown): void }) {
     "-qm",
     "fixture baseline",
   );
-  return { root, a, b };
+  return { root, a, b, cleanup };
 }
 test("managed worktree carries staged, unstaged, untracked and removed files without changing original index or HEAD", async (t) => {
   const { a, b } = await fixture(t);
@@ -85,8 +92,74 @@ test("managed worktree carries staged, unstaged, untracked and removed files wit
   await assert.rejects(validateWorktree(a, tmpdir()));
 });
 
+test("managed worktree preserves LF and CRLF changed bytes side by side with Git autocrlf enabled", async t => {
+  const {a, b} = await fixture(t);
+  git(a, "config", "core.autocrlf", "true");
+  git(a, "config", "core.safecrlf", "false");
+  await writeFile(join(a, "same.txt"), "index\n");
+  git(a, "add", "same.txt");
+  await writeFile(join(a, "same.txt"), "disk\n");
+  await writeFile(join(a, "obsolete"), "other\r\n");
+  const before = await describeGitState(a);
+  const after = await createWorktree(a, b, {carryChanges:true});
+  assert.deepEqual(after.changes, before.changes);
+  assert.equal(after.indexDigest, before.indexDigest);
+  assert.equal(await readFile(join(b, "same.txt"), "utf8"), "disk\n");
+  assert.equal(await readFile(join(b, "obsolete"), "utf8"), "other\r\n");
+  assert.equal((await describeGitState(a)).digest, before.digest);
+});
+
+test("worktree carries mixed endings and staged renames/deletions without normalizing bytes twice", async t => {
+  const {a, b} = await fixture(t);
+  git(a, "config", "core.autocrlf", "input");
+  git(a, "config", "core.safecrlf", "false");
+  git(a, "mv", "same.txt", "renamed.txt");
+  git(a, "rm", "obsolete");
+  await writeFile(join(a, ".gitattributes"), "foo text eol=crlf\nbar text eol=lf\n");
+  const files = {foo: "abc\n", bar: "abc\r\n", input: "stage\r\n", "renamed.txt": "a\r\nb\n"};
+  for (const [file, body] of Object.entries(files)) await writeFile(join(a, file), body);
+  git(a, "add", ".gitattributes", "foo", "bar", "input");
+  const before = await describeGitState(a);
+  const after = await createWorktree(a, b, {carryChanges:true});
+  assert.deepEqual(after.changes, before.changes);
+  assert.equal(after.indexDigest, before.indexDigest);
+  for (const [file, body] of Object.entries(files))
+    assert.equal(await readFile(join(b, file), "utf8"), body);
+  for (const deleted of ["same.txt", "obsolete"])
+    await assert.rejects(readFile(join(b, deleted)), {code:"ENOENT"});
+  assert.equal((await describeGitState(a)).digest, before.digest);
+});
+
+test("partial carry keeps unselected tracked paths at HEAD and preserves binary bytes and modes", async t => {
+  const { a, b } = await fixture(t);
+  const binary = "样本 bin";
+  const bytes = Buffer.from([0, 13, 10, 255]);
+  await writeFile(join(a, binary), bytes);
+  if (process.platform !== "win32") await chmod(join(a, binary), 0o755);
+  await writeFile(join(a, "obsolete"), "other staged change\n");
+  git(a, "add", binary, "obsolete");
+  const before = await describeGitState(a);
+  const after = await createWorktree(a, b, { carryChanges: [binary] });
+  assert.deepEqual(after.changedPaths, [binary]);
+  assert.deepEqual(await readFile(join(b, binary)), bytes);
+  assert.equal((await stat(join(b, binary))).mode, (await stat(join(a, binary))).mode);
+  assert.equal(git(b, "show", ":obsolete"), "initial\n");
+  assert.equal((await readFile(join(b, "obsolete"), "utf8")).trimEnd(), "initial");
+  assert.equal((await describeGitState(a)).digest, before.digest);
+});
+
+test("a sparse checkout cannot expand to a full tree while carrying tracked changes", async t => {
+  const { a, b } = await fixture(t);
+  git(a, "sparse-checkout", "set", "--no-cone", "/same.txt");
+  await writeFile(join(a, "same.txt"), "edited\n");
+  const before = await describeGitState(a);
+  await assert.rejects(createWorktree(a, b, {carryChanges: true}), {code: "ERR_WORKTREE_UNAVAILABLE"});
+  await assert.rejects(stat(b), {code: "ENOENT"});
+  assert.equal((await describeGitState(a)).digest, before.digest);
+});
+
 test("same task freezes worktree and attaches source bytes; returns to its own session; stale, locked and duplicate requests do not dispatch", async (t) => {
-  const { a, b, root } = await fixture(t);
+  const { a, b, root, cleanup } = await fixture(t);
   await createWorktree(a, b, { branch: "glint/alternate" });
   await writeFile(join(b, "same.txt"), "alternate\n");
   const opens: any[] = [],
@@ -134,7 +207,7 @@ test("same task freezes worktree and attaches source bytes; returns to its own s
     const { task } = (await svc.call("task.open", { taskId: id })) as any;
     return { cwd: task.cwd, projectCwd: task.projectCwd };
   });
-  t.after(() => svc.close());
+  cleanup.push(() => svc.close());
   const call = (m: string, p: any) => svc.call(m, p) as Promise<any>;
   const { task } = await call("task.create", {
     cwd: a,
@@ -230,7 +303,7 @@ test("same task freezes worktree and attaches source bytes; returns to its own s
 });
 
 test("an explicit frozen managed-worktree preview copies only selected changes once, without dispatching a model", async (t) => {
-  const { a, root } = await fixture(t);
+  const { a, root, cleanup } = await fixture(t);
   const { randomUUID } = await import("node:crypto");
   let opens = 0;
   const service = createTaskService({
@@ -248,7 +321,7 @@ test("an explicit frozen managed-worktree preview copies only selected changes o
       },
     },
   });
-  t.after(() => service.close());
+  cleanup.push(() => service.close());
   const call = (m: string, p: any) => service.call(m, p) as Promise<any>;
   const initial = await call("task.create", {
     cwd: a,
@@ -309,7 +382,7 @@ test("an explicit frozen managed-worktree preview copies only selected changes o
 });
 
 test("terminal keeps distinct PTYs for two worktrees of one task and rejects stale input", async (t) => {
-  const { a, b } = await fixture(t);
+  const { a, b, cleanup } = await fixture(t);
   await createWorktree(a, b, { branch: "glint/term" });
   const { createTerminals } =
     await import("../packages/daemon/src/terminal.ts");
@@ -326,7 +399,7 @@ test("terminal keeps distinct PTYs for two worktrees of one task and rejects sta
     async () => ({}),
     () => {},
   );
-  t.after(() => terms.close());
+  cleanup.push(() => terms.close());
   const original = await terms.call("terminal.open", { taskId: "one" });
   cwd = b;
   const alternate = await terms.call("terminal.open", { taskId: "one" });

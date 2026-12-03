@@ -156,3 +156,32 @@ test("Windows proxy recognition requires an explicit loopback address and valid 
   ])
     assert.equal(windowsLoopbackProxy(s), undefined);
 });
+
+test("an unreadable Windows proxy or listener stops the launch without exposing local commands", async () => {
+  const { windowsProxyForProvider } = await import("../packages/daemon/src/providers/windows-proxy.ts");
+  const saved = process.env.SystemRoot;
+  process.env.SystemRoot = "missing-private-" + crypto.randomUUID();
+  try {
+    for (const env of [{}, { HTTPS_PROXY: "http://127.0.0.1:7890" }]) {
+      await assert.rejects(windowsProxyForProvider(env), (error: any) => {
+        assert.equal(error.code, "ERR_PROVIDER_PROXY");
+        assert.doesNotMatch(error.message, /private|EncodedCommand|7890/i);
+        return true;
+      });
+    }
+  } finally {
+    if (saved === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = saved;
+  }
+});
+
+test("an ambiguous or unsupported explicit Windows proxy never becomes a direct connection", async () => {
+  const { windowsProxyForProvider } = await import("../packages/daemon/src/providers/windows-proxy.ts");
+  for (const env of [
+    { HTTPS_PROXY: "invalid" },
+    { HTTPS_PROXY: "https://localhost:0" },
+    { HTTPS_PROXY: "http=localhost:9000;https=localhost:9001" },
+    { HTTP_PROXY: "localhost:9000", HTTPS_PROXY: "localhost:9001" },
+  ])
+    await assert.rejects(windowsProxyForProvider(env), { code: "ERR_PROVIDER_PROXY" });
+});

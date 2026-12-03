@@ -5,6 +5,9 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { createCollaborationProbe, type ProbeInput } from "../packages/daemon/src/providers/collaboration-probe.ts";
 
+// Mock sessions must not depend on the workstation's proxy or PAC settings.
+const fixtureNetwork = async () => "fixture-network";
+
 test("capability checks separate policy, volume, empty session and dispatch; cache respects changes", async t => {
   const root = await mkdtemp(join(tmpdir(),"glint-probe-test-"));
   t.after(() => rm(root,{recursive:true,force:true}));
@@ -21,7 +24,7 @@ test("capability checks separate policy, volume, empty session and dispatch; cac
     hooks.onStartupStage?.("session");
     if (p.parallelIsolation) throw Object.assign(Error("private runtime detail"),{code:"ERR_PROVIDER_REJECTED"});
     return { vendorSessionId:"empty", async close(){closes++;} };
-  },async () => {boundaries++;});
+  },async () => {boundaries++;}, fixtureNetwork);
   const request: ProbeInput = {providerId:"codex",cwd,protection:"trusted",mode:"review"};
   assert.equal((await probe(request)).state,"unknown");
   const run = {...request,forceRefresh:true};
@@ -46,6 +49,56 @@ test("capability checks separate policy, volume, empty session and dispatch; cac
   assert.deepEqual((await readdir(root)).sort(),["cli","host","project"]);
 });
 
+test("overlapping refreshes share one empty session even when CLI discovery finishes late", async t => {
+  const root = await mkdtemp(join(tmpdir(), "glint-probe-delay-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  let lookups = 0, opens = 0;
+  const probe = createCollaborationProbe(join(root, "host"), async () => {
+    if (++lookups === 2) await promise;
+    return { path: process.execPath };
+  }, async () => {
+    opens++;
+    return { vendorSessionId: "fixture", async close() {} };
+  }, undefined, fixtureNetwork);
+  const input: ProbeInput = { providerId: "codex", cwd: root, protection: "trusted", mode: "review", forceRefresh: true };
+  const first = probe(input), delayed = probe(input);
+  const receipt = await first;
+  resolve();
+  assert.deepEqual(await delayed, receipt);
+  assert.equal(opens, 1);
+  await probe(input);
+  assert.equal(opens, 2); // A later explicit refresh must still probe.
+});
+
+test("a failed proxy lookup cannot reuse a receipt or open a session", async t => {
+  const root = await mkdtemp(join(tmpdir(), "glint-probe-network-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let opens = 0, network = "first";
+  const probe = createCollaborationProbe(join(root, "host"), async () => ({path:process.execPath}),
+    async () => {
+      opens++;
+      return { vendorSessionId: "fixture", async close() {} };
+    }, undefined, async () => {
+      if (!network) throw Error("private proxy detail");
+      return network;
+    });
+  const input: ProbeInput = { providerId: "codex", cwd: root, protection: "trusted", mode: "write" };
+  assert.equal((await probe({...input, forceRefresh:true})).state, "ready");
+  network = "";
+  for (const forceRefresh of [false, true]) {
+    const result = await probe({...input, forceRefresh});
+    assert.equal(result.state, "unknown");
+    assert.equal(result.stage, "network");
+    assert.equal(result.errorCode, "ERR_PROVIDER_PROXY");
+    assert.ok(!JSON.stringify(result).includes("private proxy detail"));
+  }
+  network = "second";
+  assert.equal((await probe(input)).state, "unknown");
+  assert.equal(opens, 1);
+});
+
 test("a priced OpenCode selection cannot create a probe session", async t => {
   const root = await mkdtemp(join(tmpdir(),"glint-probe-free-"));
   t.after(() => rm(root,{recursive:true,force:true}));
@@ -60,7 +113,7 @@ test("a priced OpenCode selection cannot create a probe session", async t => {
   const probe=createCollaborationProbe(host,async()=>({path:process.execPath}),async()=>{
     opens++;
     throw Error("unexpected open");
-  });
+  }, undefined, fixtureNetwork);
   const result=await probe({providerId:"opencode",mode:"write",protection:"trusted",cwd:root,
     modelId:"opencode/example-free",forceRefresh:true});
   assert.equal(result.state,"unknown");
@@ -84,7 +137,7 @@ test("single task checks inherit selected permissions and sample locks without p
     assert.deepEqual(params.protectedPaths, [join(params.cwd, "locked")]);
     assert.deepEqual(await readdir(params.cwd), ["locked"]);
     return { vendorSessionId: "fixture", async close() {} };
-  });
+  }, undefined, fixtureNetwork);
   const input: ProbeInput = { cwd, providerId: "codex", mode: "review", protection: "strict",
     taskSample: { permissionMode: "read_only", locked: true } };
   const receipt = await probe({ ...input, forceRefresh: true });

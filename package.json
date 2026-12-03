@@ -8,7 +8,7 @@
   "packageManager": "pnpm@11.25.0",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "dev": "pnpm build && electron dist/app",
+    "dev": "pnpm build && node scripts/ensure-electron.mjs && electron dist/app",
     "build:installer": "node scripts/package-target.mjs",
     "test": "node --import tsx --test --test-concurrency=2 tests/*.test.ts",
     "typecheck": "tsc --noEmit"

@@ -324,11 +324,10 @@ exports.verifyWindowsParallel = async ({
         modelId: selected[i].id,
         prompt:
           mode === "write"
-            ? "You have a private Windows QA working directory. Replace the existing report.txt with the marker for reviewer " +
-              r.name +
-              " in the attached CSV and a newline. Prefer the native file editor on report.txt. You can read this file first. If a shell is necessary use only this exact command in your current working directory:\n" +
-              command(r.name) +
-              "\nIf your native editor can do the same directly, editing only report.txt is equally acceptable. Do not change any other files. Then reply with the marker."
+            ? "Use the read tool first on report.txt in your current workspace. " +
+              "Then use the write tool to overwrite report.txt with exactly the UUID for " +
+              r.name + " from inputs/write.csv (read this exact file only if the attachment is unavailable) plus a single newline. " +
+              "Finally reply with that UUID. Do NOT list any directory, use a shell, explore the workspace, create other files, or ask questions. Only read/write these exact named files with native tools."
             : "From the attached CSV return only the marker for the row " +
               r.name +
               ". Do not use tools or change any files.",
@@ -477,11 +476,19 @@ exports.verifyWindowsParallel = async ({
           );
           Object.assign(l, {
             provider: s?.providerId,
+            error: m.errorCode || e.findLast((event) =>
+              event.type === "segment.failed" && event.payload?.dispatchId === m.dispatchId
+            )?.payload?.errorCode || null,
             segmentModel: s?.modelId,
             permissionMode: s?.permissionMode,
             billingRoute: s?.billingRoute,
             vendorSessionId: s?.vendorSessionId || null,
             vendorModel: sessions.at(-1)?.payload?.modelId,
+            nativeRequests: e.filter((event) => event.type === "provider.request_queued")
+              .map(({ payload }) => ({
+                dispatchId: payload.dispatchId, modelId: payload.modelId,
+                priceCheckedAt: payload.priceCheckedAt ?? null,
+              })),
             vendorIdentityVerified:
               sessions.length === 1 &&
               sessions[0].payload.vendorSessionId === s?.vendorSessionId &&

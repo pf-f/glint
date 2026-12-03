@@ -28,7 +28,9 @@ test("interactive terminal keeps the selected venv and opens a separate PTY when
     const a = await terms.call("terminal.open", { taskId: "t" });
     await terms.call("terminal.write", {
       terminalId: a.terminalId,
-      data: "printf '%s' \"$VIRTUAL_ENV\" > selected-prefix.txt\n",
+      data: process.platform === "win32"
+        ? "powershell.exe -NoProfile -Command \"[IO.File]::WriteAllText('selected-prefix.txt',$env:VIRTUAL_ENV)\"\r"
+        : "printf '%s' \"$VIRTUAL_ENV\" > selected-prefix.txt\n",
     });
     let actual = "";
     for (let i = 0; i < 100; i++) {
@@ -50,6 +52,6 @@ test("interactive terminal keeps the selected venv and opens a separate PTY when
     assert.equal(b.envKey, current);
   } finally {
     terms.close();
-    await rm(work, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true, maxRetries: 5 });
   }
 });

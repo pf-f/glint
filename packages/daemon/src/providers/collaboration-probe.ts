@@ -2,10 +2,11 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { release } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
-import { checkProvider, exec, fail, type Dict, type Hooks, type Provider } from "./common.ts";
+import { checkProvider, fail, type Dict, type Hooks, type Provider } from "./common.ts";
 import { officialFreeModels, requireFree } from "./free.ts";
 import { assertParallelIsolation } from "./parallel-isolation.ts";
 import { session } from "./session.ts";
+import { readWindowsProxySettings } from "./windows-proxy.ts";
 
 export type ProbeInput = {
   cwd: string;
@@ -28,14 +29,11 @@ async function networkIdentity() {
   const hash = createHash("sha256");
   for (const key of ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY","http_proxy","https_proxy","all_proxy","no_proxy"])
     hash.update(JSON.stringify([key, process.env[key] ?? null]));
-  if (process.platform === "win32") {
-    const reg = join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
-    // Fingerprint settings without storing or returning proxy addresses.
-    const key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
-    const values = await Promise.all(["ProxyEnable", "ProxyServer", "AutoConfigURL"].map(name =>
-      exec(reg, ["query", key, "/v", name], { timeout: 3000, windowsHide: true })
-        .then(result => result.stdout).catch(() => "")));
-    hash.update(JSON.stringify(values));
+  if (process.platform === "win32" &&
+      !(process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY)) {
+    // Use the same in-flight settings read as the provider. Never convert a
+    // timeout to a "no proxy" fingerprint or publish proxy addresses.
+    hash.update(JSON.stringify(await readWindowsProxySettings() ?? null));
   }
   return hash.digest("hex");
 }
@@ -46,8 +44,10 @@ export function createCollaborationProbe(
   openSession: (dataDir: string, params: Dict, hooks: Hooks) =>
     Promise<{ vendorSessionId?: string | null; close(): Promise<void> }> = session,
   checkIsolation = assertParallelIsolation,
+  identifyNetwork = networkIdentity,
 ) {
-  const cache = new Map<string, { expires: number; receipt: Receipt }>();
+  const cache = new Map<string, { expires: number; receipt: Receipt; generation: number }>();
+  let generation = 0;
   const pending = new Map<string, Promise<Receipt>>();
   const ttl = 120_000;
   return async function probe(input: ProbeInput): Promise<Receipt> {
@@ -64,12 +64,14 @@ export function createCollaborationProbe(
     if (providerId === "antigravity")
       return receipt("manual", "manual", "Antigravity 由用户在助理回合中发起验证。");
     if (!input.forceRefresh && !cache.size) return unknown;
+    const started = generation;
     const bin = await binary(providerId);
     if (!bin) return receipt("blocked", "binary", "执行机上未找到该官方命令行工具。", "ERR_PROVIDER_NOT_INSTALLED");
     const cwd = await realpath(input.cwd);
     const [volume, program, binaryPath, network] = await Promise.all([
-      stat(cwd, {bigint:true}), stat(bin.path, {bigint:true}), realpath(bin.path), networkIdentity(),
+      stat(cwd, {bigint:true}), stat(bin.path, {bigint:true}), realpath(bin.path), identifyNetwork().catch(() => null),
     ]);
+    if (network === null) return receipt("unknown", "network", "无法核实代理设置，未建立空会话，请稍后重试。", "ERR_PROVIDER_PROXY");
     if (!volume.isDirectory()) throw fail("协作探测需要目录。", "ERR_WORKSPACE_INVALID");
     const key = JSON.stringify([providerId, input.mode, input.protection, input.modelId ?? null, input.taskSample ?? null,
       release(), String(volume.dev), binaryPath, String(program.size), String(program.mtimeNs), network]);
@@ -77,6 +79,11 @@ export function createCollaborationProbe(
     if (!input.forceRefresh) return previous && Date.now() < previous.expires ? previous.receipt : unknown;
     const underway = pending.get(key);
     if (underway) return underway;
+    // Discovery (including Windows proxy lookups) can finish after a peer's
+    // empty session has already closed. Share only that overlapping refresh,
+    // after confirming the exact binary, network, policy and volume key.
+    if (previous && previous.generation > started && Date.now() < previous.expires)
+      return previous.receipt;
     async function run(): Promise<Receipt> {
       let stage = "directory";
       // This is also the volume where Glint materializes parallel member copies.
@@ -135,7 +142,7 @@ export function createCollaborationProbe(
     const work = run().then(value => {
       for (const [key,row] of cache) if (row.expires <= Date.now()) cache.delete(key);
       if (cache.size >= 128) cache.delete(cache.keys().next().value!);
-      cache.set(key, { expires: Date.now() + ttl, receipt: value });
+      cache.set(key, { expires: Date.now() + ttl, receipt: value, generation: ++generation });
       return value;
     }).finally(() => pending.delete(key));
     pending.set(key, work);

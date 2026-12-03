@@ -91,7 +91,8 @@ test("observations distinguish metadata, excluded links and unvisited paths in p
   await writeFile(join(cwd,"large.txt"),"x".repeat(129*1024));
   await writeFile(join(root,"sensitive"),"private");
   await link(join(root,"sensitive"),join(cwd,"linked.txt"));
-  await symlink(join(root,"sensitive"),join(cwd,"alias.txt"));
+  if (process.platform === "win32") await symlink(root,join(cwd,"alias.txt"),"junction");
+  else await symlink(join(root,"sensitive"),join(cwd,"alias.txt"));
   const full=(await observeWorkspace({cwd})).observation;
   assert.equal(full.files["large.txt"].hash,undefined);
   assert.ok(full.omitted.includes("linked.txt") && full.omitted.includes("alias.txt"));
@@ -106,9 +107,9 @@ test("previous-version projects show uncertainty until their first Host observat
   const { openStore } = await import("../packages/daemon/src/tasks/store.ts");
   const { handoffObservation } = await import("../packages/daemon/src/tasks/file-handoff.ts");
   const root = await mkdtemp(join(tmpdir(),"glint-old-ledger-"));
-  t.after(() => rm(root,{recursive:true,force:true}));
   const cwd=join(root,"project"); await mkdir(cwd); await writeFile(join(cwd,"file.csv"),"A,2");
-  const store=openStore(join(root,"host")); t.after(()=>store.db.close());
+  const store=openStore(join(root,"host"));
+  t.after(async () => { store.db.close(); await rm(root,{recursive:true,force:true}); });
   const old=await handoffObservation(store,{taskId:"old",branchId:"oldA",cwd,locks:[],references:["file.csv"],observedPaths:[".env"],selectedOnly:false});
   assert.equal(old.previousSeq,null); assert.match(old.text,/缺少可比较的历史文件指纹/);
   assert.deepEqual(old.entries,[{path:"file.csv",kind:"legacy"}]);

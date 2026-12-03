@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, lstat, realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { TaskError } from "../../../protocol/src/tasks.ts";
@@ -301,52 +301,59 @@ export async function createWorktree(
   const changes = source.changes.filter((c) => selected.has(c.path));
   if (changes.length !== selected.size || changes.some((c) => c.excluded))
     throw fail("所选改动未在可携带清单内。");
-  const tracked = changes.filter((c) => c.status !== "??").map((c) => c.path);
-  const patch = async (cached: boolean) =>
-    tracked.length
-      ? git(sourceCwd, [
-          "diff",
-          ...(cached ? ["--cached"] : []),
-          "--binary",
-          "--no-ext-diff",
-          "--no-textconv",
-          "--no-renames",
-          "--",
-          ...tracked,
-        ])
-      : Buffer.alloc(0);
-  const [staged, unstaged] = await Promise.all([patch(true), patch(false)]);
+  const tracked = new Set(changes.filter((c) => c.status !== "??").map((c) => c.path));
+  // Keep the staged blobs separate from the actual working bytes. A diff/apply
+  // round trip can silently normalize CRLF or mixed endings, even when the
+  // editor wrote LF, if autocrlf or attributes request a different checkout.
+  async function selectedIndex(cwd: string, expectedDigest: string) {
+    const raw = await git(cwd, ["ls-files", "--stage", "-z"]);
+    if (hash(raw) !== expectedDigest || !Buffer.from(raw.toString()).equals(raw))
+      throw fail("Git 索引已变化或路径编码不受支持。");
+    return raw.toString().split("\0").filter((row) =>
+      row && tracked.has(row.slice(row.indexOf("\t") + 1)),
+    );
+  }
+  if (tracked.size && (await git(sourceCwd, [
+    "config", "--bool", "--default", "false", "--get", "core.sparseCheckout",
+  ])).toString().trim() === "true")
+    throw fail("稀疏工作树无法安全地携带已跟踪改动，请在完整工作树中操作。");
+  const staged = tracked.size ? await selectedIndex(sourceCwd, source.indexDigest) : [];
   await git(sourceCwd, [
     "worktree",
     "add",
+    ...(tracked.size ? ["--no-checkout"] : []),
     ...(options.branch ? ["-b", options.branch] : ["--detach"]),
     "--",
     target,
     source.head,
   ]);
   try {
-    if (staged.length)
-      await git(
-        target,
-        ["apply", "--binary", "--index", "--whitespace=nowarn", "-"],
-        staged,
-      );
-    if (unstaged.length)
-      await git(
-        target,
-        ["apply", "--binary", "--whitespace=nowarn", "-"],
-        unstaged,
-      );
-    for (const item of changes.filter((c) => c.status === "??")) {
+    if (tracked.size) {
+      await git(target, ["read-tree", source.head]);
+      // Shared object database, separate index. Mode 0 also handles staged
+      // deletions. NUL-delimited stdin avoids command-line length/quoting limits.
+      const remove = Array.from(tracked, (path) => "0 " + source.head + "\t" + path);
+      await git(target, ["update-index", "-z", "--index-info"],
+        Buffer.from([...remove, ...staged, ""].join("\0")));
+      const entries = await git(target, ["ls-files", "-z"]);
+      const rest = entries.toString().split("\0").filter((p) => p && !tracked.has(p));
+      if (rest.length)
+        await git(target, ["checkout-index", "-u", "-z", "--stdin"],
+          Buffer.from(rest.join("\0") + "\0"));
+    }
+    // Selected files have never been checked out. inspect creates them with
+    // exclusive open, never replacing an intervening edit; absent files stay absent.
+    for (const item of changes.filter((c) => c.hash)) {
       const d = posix.dirname(item.path);
       await safeDirectory(target, d === "." ? "" : d, true);
-      const copy = await inspect(sourceCwd, item.path, join(target, item.path));
+      const copy = await inspect(sourceCwd, item.path, join(target, item.path), true);
       if (!copy || copy.hash !== item.hash)
-        throw fail("未跟踪文件在携带期间发生变化。");
-      await chmod(join(target, item.path), copy.mode);
+        throw fail("源文件在携带期间发生变化。");
     }
     const after = await describeGitState(target);
     if (
+      after.head !== source.head ||
+      (tracked.size && stable(await selectedIndex(target, after.indexDigest)) !== stable(staged)) ||
       (changes.length && stable(after.changes) !== stable(changes)) ||
       (await describeGitState(sourceCwd)).digest !== source.digest
     )

@@ -6,6 +6,10 @@ const path = require("node:path");
 // An installed Host has no access to the development checkout's node_modules.
 module.exports = async function verifyPackagedPty(context) {
   const { appOutDir, packager, electronPlatformName } = context;
+  // Validate the merged builder configuration as well as the files. Duplicate
+  // rules can race even if both copies happen to succeed on this run.
+  for (const target of ["runtime", "runtime/node_modules/node-pty"])
+    assert.equal(packager.config.extraResources.filter(rule => rule.to === target).length, 1, target);
   const resources = electronPlatformName === "darwin"
     ? path.join(appOutDir, packager.appInfo.productFilename + ".app", "Contents", "Resources")
     : path.join(appOutDir, "resources");

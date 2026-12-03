@@ -479,6 +479,7 @@ async function openProviderSession(
     cancelRequested = false,
     modelId = "";
   let acpPromptInFlight = false;
+  let dispatchPriceCheckedAt: string | undefined;
   const cancelPermissions = new Set<() => void>();
   const fileProposals = codexFileProposals();
   let finish: ((value: Dict) => void) | undefined,
@@ -836,7 +837,10 @@ async function openProviderSession(
     },
     (method) => {
       if (method === "turn/start" || method === "session/prompt" || method === "turn/steer")
-        emit("provider.request_queued", { method, modelId, vendorSessionId });
+        emit("provider.request_queued", {
+          method, modelId, vendorSessionId,
+          ...(dispatchPriceCheckedAt ? { priceCheckedAt: dispatchPriceCheckedAt } : {}),
+        });
     },
   );
   // A cold OpenCode initializes and then loads its catalogue in separate ACP calls.
@@ -862,7 +866,14 @@ async function openProviderSession(
       codex
         ? { clientInfo, capabilities: {} }
         : { protocolVersion: 1, clientCapabilities: {}, clientInfo },
-    );
+    ).catch((error) => {
+      if (protectedCodex && error?.windowsAccessDenied)
+        throw fail(
+          "Codex 在 Windows 目录保护下初始化时因访问被拒绝而退出（系统错误 5）。可能无法访问所需的本地文件。目录保护仍有效，本回合未发送。",
+          "ERR_LOCK_UNSUPPORTED",
+        );
+      throw error;
+    });
     if (codex) {
       hooks.onStartupStage?.("account");
       rpc.notify("initialized");
@@ -1209,12 +1220,13 @@ async function openProviderSession(
       cancelRequested = false;
       try {
         if (provider === "opencode") {
-          requireFree(modelId, await officialFreeModels());
           try {
             await pinAcpModel?.();
           } catch (e: any) {
             throw fail(e.message, e.code || "ERR_MODEL_UNAVAILABLE");
           }
+          requireFree(modelId, await officialFreeModels());
+          dispatchPriceCheckedAt = new Date().toISOString();
         }
         if (cancelRequested || hooks.signal?.aborted)
           throw fail("投递前已停止。", "ERR_CANCELLED");

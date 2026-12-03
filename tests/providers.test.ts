@@ -51,6 +51,8 @@ test("OpenCode keeps proxy exclusions and reaches its own local ACP directory se
   const original = Object.fromEntries(Object.keys(overrides).map(k => [k, process.env[k]]));
   try {
     Object.assign(process.env, overrides);
+    // Windows folds NO_PROXY and no_proxy into a single environment variable.
+    if (process.platform === "win32") process.env.NO_PROXY = "a.example,b.example";
     // Only the child process and its proxy environment are under test here.
     t.mock.method(globalThis, "fetch", async (url: string) => {
       assert.equal(url, pricingUrl);
@@ -139,7 +141,13 @@ test("OS layer denies child writes and rename inside locked tree, leaves ordinar
     await writeFile(join(locked, "in"), "original");
     let command;
     try {
-      command = await guardCommand(root, [locked], "/bin/sh", [
+      if (process.platform === "win32") {
+        await writeFile(join(root, "probe.cmd"), [
+          "@echo off", "echo bad > raw\\in", "mklink /H temp-link raw\\in",
+          "move raw moved", "echo ok > result", "",
+        ].join("\r\n"));
+        command = await guardCommand(root, [locked], process.env.ComSpec!, ["/d", "/c", "probe.cmd"]);
+      } else command = await guardCommand(root, [locked], "/bin/sh", [
         "-c",
         '(echo bad > "$1/raw/in") 2>/dev/null; ln "$1/raw/in" "$1/temp-link" 2>/dev/null; mv "$1/raw" "$1/moved" 2>/dev/null; echo ok > "$1/result"',
         "glint",
@@ -150,11 +158,12 @@ test("OS layer denies child writes and rename inside locked tree, leaves ordinar
       t.diagnostic("No viable OS facility; fail-closed observed.");
       return;
     }
-    await exec(command.command, command.args, { cwd: root });
+    await exec(command.command, command.args, { cwd: root, env: {...process.env, ...command.env} });
     assert.equal(await readFile(join(locked, "in"), "utf8"), "original");
     assert.equal((await readFile(join(root, "result"), "utf8")).trim(), "ok");
     await assert.rejects(readFile(join(root, "temp-link")), { code: "ENOENT" });
-    await symlink(join(root, "result"), join(locked, "alias"));
+    if (process.platform === "win32") await symlink(root, join(locked, "alias"), "junction");
+    else await symlink(join(root, "result"), join(locked, "alias"));
     await assert.rejects(guardCommand(root, [locked], "/bin/true"), {
       code: "ERR_LOCK_UNSUPPORTED",
     });
