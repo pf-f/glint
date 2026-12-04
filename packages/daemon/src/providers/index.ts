@@ -7,9 +7,11 @@ import {
   stat,
   mkdtemp,
   rm,
+  rmdir,
 } from "node:fs/promises";
 import { join, isAbsolute } from "node:path";
 import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { createProfiles, environments, inspectEnv } from "../profiles/index.ts";
 import { executionEnvironmentDigest } from "../profiles/activation.ts";
@@ -40,6 +42,23 @@ import {
 import { guardCommand } from "./guard.ts";
 import { validateCollaborationLaunch } from "./collaboration-policy.ts";
 import { createCollaborationProbe } from "./collaboration-probe.ts";
+
+async function removeBusyCatalogDirectory(cwd: string) {
+  // A detached agy helper may keep its cwd open after `agy models` exits.
+  // Only remove an empty directory on delayed attempts.
+  for (const ms of [1000, 2000, 4000, 8000, 16000, 32000]) {
+    await delay(ms, undefined, { ref: false });
+    try {
+      await rmdir(cwd);
+      return;
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (code === "ENOENT") return;
+      if (code !== "EBUSY") break;
+    }
+  }
+  console.warn("Glint could not remove an Antigravity catalog directory.");
+}
 
 async function antigravityCatalog(path: string, cwd: string) {
   const call = executableInvocation(path, ["models"], process.env);
@@ -312,8 +331,15 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
         });
       throw e;
     } finally {
-      // Windows CLI helpers may briefly retain their parent's working directory.
-      await rm(cwd, { recursive: true, force: true, maxRetries: process.platform === "win32" ? 8 : 0 });
+      try {
+        await rm(cwd, { recursive: true, force: true, maxRetries: process.platform === "win32" ? 8 : 0 });
+      } catch (error) {
+        const { code, syscall, path } = error as NodeJS.ErrnoException;
+        if (process.platform !== "win32" || id !== "antigravity" ||
+            code !== "EBUSY" || syscall !== "rmdir" || path !== cwd) throw error;
+        // Preserve both successful discovery and the original provider error.
+        void removeBusyCatalogDirectory(cwd);
+      }
     }
   }
   function models(id: Provider, force = false) {

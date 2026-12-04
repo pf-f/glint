@@ -31,9 +31,10 @@ import { randomUUID, createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import type { HostConnection } from "../../daemon/src/transport";
 import { badgeBitmap } from "./badge";
+import { ownsNotificationShortcut, setDesktopIdentity } from "./identity";
 
 const launchClock = { entry: Date.now(), ready: 0, window: 0, navigation: 0 };
-app.setName("Glint");
+setDesktopIdentity(app);
 protocol.registerSchemesAsPrivileged([
   {
     scheme: "glint-media",
@@ -79,6 +80,23 @@ type Media = {
 const media = new Map<string, Media>();
 const remoteCache = new Map<string, any>();
 const label = (zh: string, en: string) => (lang === "en" ? en : zh);
+function showNotice(
+  options: { title: string; body: string; silent: boolean },
+  onClick?: () => void,
+) {
+  if (process.platform === "win32" &&
+      !ownsNotificationShortcut(app.getPath("appData"), process.execPath, shell.readShortcutLink)) {
+    tray?.displayBalloon({
+      title: options.title, content: options.body,
+      noSound: options.silent, respectQuietTime: true,
+    });
+    return;
+  }
+  if (!Notification.isSupported()) return;
+  const notice = new Notification(options);
+  if (onClick) notice.on("click", onClick);
+  notice.show();
+}
 function notify(hostId: string, method: string, params: any) {
   win?.webContents.send("glint:event", { hostId, method, params });
   if (
@@ -90,22 +108,19 @@ function notify(hostId: string, method: string, params: any) {
       "question.requested",
       "segment.completed",
       "segment.failed",
-    ].includes(params?.type) &&
-    Notification.isSupported()
+    ].includes(params?.type)
   ) {
-    const n = new Notification({
+    showNotice({
       title:
         params.type === "approval.requested"
           ? label("Glint · 待审批", "Glint · Approval requested")
           : label("Glint · 任务更新", "Glint · Task update"),
       body: params.payload?.title || label("点此查看任务", "Open this task"),
       silent: prefs.sound === false,
-    });
-    n.on("click", () => {
+    }, () => {
       show();
       notify(hostId, "desktop.openTask", { taskId: params.taskId });
     });
-    n.show();
   }
 }
 async function acquire() {
@@ -547,15 +562,15 @@ async function makeWindow() {
         return;
       }
       w.hide();
-      if (count && prefs.notify !== false && Notification.isSupported())
-        new Notification({
+      if (count && prefs.notify !== false)
+        showNotice({
           title: "Glint",
           body: label(
             count + " 个本机任务继续在后台运行。",
             count + " local tasks continue in the background.",
           ),
           silent: true,
-        }).show();
+        });
     })();
   });
   win.on("closed", () => {
@@ -871,6 +886,7 @@ else {
         }
         tray.setToolTip("Glint");
         tray.on("click", show);
+        if (process.platform === "win32") tray.on("balloon-click", show);
         refreshMenu();
       }
       Menu.setApplicationMenu(
