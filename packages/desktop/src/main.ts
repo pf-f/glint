@@ -31,9 +31,10 @@ import { randomUUID, createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import type { HostConnection } from "../../daemon/src/transport";
 import { badgeBitmap } from "./badge";
+import { setDesktopIdentity } from "./identity";
 
 const launchClock = { entry: Date.now(), ready: 0, window: 0, navigation: 0 };
-app.setName("Glint");
+setDesktopIdentity(app);
 protocol.registerSchemesAsPrivileged([
   {
     scheme: "glint-media",
