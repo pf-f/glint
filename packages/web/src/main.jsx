@@ -13,6 +13,7 @@ import { useInbox, useDetail } from "./workbenchData";
 import {
   draftKey,
   inspectorView,
+  moveUnboundDraft,
   readDraft,
   rememberLocation,
   restored,
@@ -789,15 +790,8 @@ function Shell({ prefs, changePrefs }) {
     }
   }
   function updateCwd(path) {
-    if (
-      !selected &&
-      path !== cwd &&
-      !Object.keys(readDraft(draftKey(host, null, path))).length &&
-      !draftRecord.reference
-    ) {
-      writeDraft(draftKey(host, null, path), draftRecord);
-      writeDraft(editorKey, {});
-    }
+    if (!selected && path !== cwd)
+      moveUnboundDraft(editorKey, draftKey(host, null, path));
     setCwd(path);
     safeStore("glint.recent." + host, path);
     if (path)

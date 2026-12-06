@@ -309,7 +309,25 @@ try {
     assert.equal(await folder.innerText(), original);
     assert.equal(await page.getByRole("textbox", { name: "任务消息" }).inputValue(), draftBeforeReload);
     checks.push("directory preview, retry after folder restoration, cancel without changing draft");
-    await page.getByRole("textbox", { name: "任务消息" }).fill("");
+    const editor = page.getByRole("textbox", { name: "任务消息" });
+    await page.getByRole("button", { name: "输入目录路径…" }).click();
+    await path.fill(missing);
+    await path.press("Enter");
+    await expect(confirm).toBeEnabled();
+    // A composer write must be read even when the parent has not re-rendered.
+    await page.evaluate((text) => {
+      const editor = document.querySelector('textarea[aria-label="任务消息"]');
+      const value = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      value.call(editor, text);
+      editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+    }, "latest text before folder confirmation");
+    await expect(editor).toHaveValue("latest text before folder confirmation");
+    await confirm.click();
+    await expect(editor).toHaveValue("latest text before folder confirmation");
+    await page.reload();
+    await expect(editor).toHaveValue("latest text before folder confirmation");
+    checks.push("directory change preserves the latest plain text before and after reload");
+    await editor.fill("");
     checks.push("profile starter populates a draft");
   }
   const rpc = (method, params = {}) =>

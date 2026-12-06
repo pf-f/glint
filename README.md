@@ -1,17 +1,51 @@
-<p align="center"><img src="build/mark.svg" width="92" height="92" alt="Glint 图标"></p>
+<p align="center"><img src="./build/mark.svg" width="80" height="80" alt="Glint logo"></p>
 
-<h1 align="center">Glint</h1>
+# Glint
 
-<p align="center">在一个桌面工作台里，让多位 AI 助理接手同一项任务。</p>
-<p align="center"><a href="#运行-glint">运行 Glint</a> · <a href="#试一次接力">试一次接力</a> · <a href="CONTRIBUTING.md">参与开发</a></p>
+**A desktop workspace for handing one task across coding agents without losing its files or decisions.**
 
-你可以请一位助理读文件，换另一位处理，再回到第一位核对结果。Glint 把对话、交接单和文件放在同一个任务里。换人前可以检查发给对方的内容，切回来时默认续用该助理上一次的兼容会话。
+English · [简体中文](./README.zh-CN.md)
 
-![Glint 深色首页，显示目录选择和空白输入框](docs/images/workspace.png)
+[Download](https://github.com/pf-f/glint/releases/latest) · [Try the offline demo](#try-the-offline-demo) · [Develop Glint](./CONTRIBUTING.md)
 
-## 运行 Glint
+![Glint workspace with the folder picker and task composer](./docs/images/workspace.png)
 
-先安装 Git、Node.js 24 和 pnpm 11.25.0。首次安装依赖和桌面运行环境需要联网。
+Ask one agent to inspect the inputs, another to make a change, and the first to review the result. Glint keeps the conversation, handoff notes, and files together. Preview what the next agent will receive; when you switch back, Glint resumes that agent's last compatible session by default.
+
+## Get started
+
+1. Download the desktop app from [GitHub Releases](https://github.com/pf-f/glint/releases/latest). Use the DMG for an Apple Silicon Mac or the preview installer for Windows x64. Consult the release notes for the exact build and known issues.
+2. For real work, install and sign in to Codex, Antigravity, or OpenCode on the machine that will run the task. Check the CLI and model in **Settings → Assistants & Models**. The offline demo needs none of these.
+3. Select a working folder or Git repository and send a message. If you enter a path by hand, check the resolved folder before confirming. You can also start a chat without a project; each such chat has a separate folder.
+
+## Try the offline demo
+
+Open **Glint → Open handoff example** and select the duplicate-order task. It's a read-only example that works offline, with no account or model call.
+
+| Step | What to check |
+| --- | --- |
+| Read the input | `input.csv` has four rows: S01, S02, S02, S03. |
+| Hand off the count | `counts.tsv` shows counts of 1, 2, and 1. |
+| Review the result | `report.md` identifies the duplicate in rows 2 and 3. |
+
+To repeat it with your own agents, put a small CSV in an empty folder, ask the first agent to inspect it, and wait for a reply. Switch agents and check the handoff preview before sending. Switch back to review the result in the first agent's session. To change only the model, use the selector next to the composer; it applies to the next message.
+
+## Ways to work
+
+- **Handoff and resume:** Work in one folder, reference files, review changes, approve actions, or explicitly start a fresh agent session.
+- **Parallel review:** Give agents the same fixed materials and bring selected feedback back to the main task.
+- **Independent edits:** Give each agent a working copy so you can compare, adopt, or revert changes. For Git projects you can also create separate worktrees for longer-running tasks.
+- **SSH execution:** Select an SSH host to run commands and file operations there. Linux can be used as an execution host; that does not imply a packaged Linux desktop app.
+
+## Data and permissions
+
+Task records are stored on the execution machine. The selected agent receives the prompt and relevant context as you send it. Your provider manages accounts, models, and usage. Review referenced files and conversation excerpts before a handoff.
+
+Protected runs rely on the execution machine's operating-system controls. Glint blocks the run when its protection checks fail. A working copy or Git worktree is useful for organizing trusted work, but it does not prevent a process from accessing other folders. Strict mode may fail to start an agent on some setups, including Windows with certain proxy and provider configurations.
+
+## Build from source
+
+Install Git, Node.js 24, and pnpm 11.25.0. The first dependency and desktop runtime downloads require internet access.
 
 ```sh
 git clone https://github.com/pf-f/glint.git
@@ -20,39 +54,4 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-**想先看看效果？** 在应用菜单选 **Glint → 打开接力示例**。这是可离线查看的只读样例，无需登录或调用模型。
-
-**想处理自己的文件？** 在执行任务的电脑上安装并登录助理的官方命令行工具。在 **设置 → 助理与模型** 检查程序和模型，再选择工作文件夹。普通文件夹和 Git 仓库都可以使用。直接发送消息也可以开始「无项目聊天」，每条聊天有独立的文件夹。
-
-## 试一次接力
-
-示例从四笔订单开始。打开「查找重复订单」，沿着对话查看三次交接，再打开结果文件核对。
-
-| 步骤 | 任务 | 可以核对的结果 |
-| --- | --- | --- |
-| 读入 | 查看 `input.csv` | 四行编号为 S01、S02、S02、S03 |
-| 统计 | 让下一位助理按编号计数 | `counts.tsv` 中三个编号分别出现 1、2、1 次 |
-| 复核 | 对照原表写报告，再交回最初的助理 | `report.md` 指出第 2、3 笔订单编号相同 |
-
-要自己重做，在空文件夹里新建 `input.csv`，第一行填「订单编号」，接着每行填一个编号。发出第一条要求，等回复结束后切换助理。查看交接预览，再确认发送。只换模型时，可以直接在输入框旁选择，下一条消息就会生效。
-
-## 选择适合任务的工作方式
-
-- **轮流处理**　围绕一个目录持续对话。可以引用文件、查看改动、审批操作，也可以显式新开助理会话。
-- **一起评审**　让多位助理分别审阅同一份固定材料，再把选中的意见带回主任务。
-- **独立修改**　让每位成员在自己的工作副本里操作，比较结果后按需采纳或撤回。Git 项目还可以建立独立工作树，作为长期子任务。
-- **远程执行**　在设置中添加 SSH 主机。桌面端显示任务，文件操作和命令在所选执行机上运行。
-
-## 数据与权限
-
-Glint 在执行机保存任务记录。发送时，选中的助理会收到提示词和相应上下文。账号、模型可用性和用量由各服务管理。交接前请检查引用的文件和对话内容。
-
-目录保护依赖执行机的系统能力。保护检查失败时，Glint 会阻止受保护任务启动。可信协作使用独立工作副本，适合已信任的项目和助理。工作副本本身无法限制程序访问其他目录。
-
-## 平台与许可
-
-当前版本已在 Apple Silicon Mac 上验证。Linux 可用作 SSH 执行机。
-
-Windows x64 的 1.7.0 修复版已实测普通文件读写、可信并行和升级恢复。使用代理时，严格目录保护下的助理会话仍可能无法启动。1.7.1 已合入修复，安装版待 Windows 实机复验。
-
-Glint 采用 [Apache License 2.0](LICENSE)。构建、测试和提交说明见 [贡献指南](CONTRIBUTING.md)。
+See the [contribution guide](./CONTRIBUTING.md) for development and tests. Glint is licensed under [Apache License 2.0](./LICENSE).

@@ -31,7 +31,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import type { HostConnection } from "../../daemon/src/transport";
 import { badgeBitmap } from "./badge";
-import { ownsNotificationShortcut, setDesktopIdentity } from "./identity";
+import { ownsNotificationShortcut, setDesktopIdentity, windowsTaskToast } from "./identity";
 
 const launchClock = { entry: Date.now(), ready: 0, window: 0, navigation: 0 };
 setDesktopIdentity(app);
@@ -93,7 +93,9 @@ function showNotice(
     return;
   }
   if (!Notification.isSupported()) return;
-  const notice = new Notification(options);
+  const notice = new Notification(
+    process.platform === "win32" && onClick ? windowsTaskToast(options) : options,
+  );
   if (onClick) notice.on("click", onClick);
   notice.show();
 }

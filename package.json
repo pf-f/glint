@@ -1,7 +1,7 @@
 {
   "name": "glint",
   "license": "Apache-2.0",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "description": "Private multi-assistant desktop workspace",
   "private": true,
   "type": "module",

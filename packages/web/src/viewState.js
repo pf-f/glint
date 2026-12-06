@@ -72,6 +72,25 @@ export function writeDraft(key, draft) {
   pendingDrafts.set(key, { ...draft });
   if (!draftTimer) draftTimer = setTimeout(flushDrafts, 100);
 }
+// Carry only plain text when a new-task composer is pointed at an empty folder.
+export function moveUnboundDraft(from, to) {
+  if (from === to) return false;
+  const current = readDraft(from);
+  if (!current.text || current.attachments?.length || current.reference || current.nextModel)
+    return false;
+  const target = readDraft(to);
+  if (target.text || target.attachments?.length || target.reference || target.nextModel)
+    return false;
+  try {
+    // Persist the destination before clearing the only copy at the source.
+    localStorage.setItem(to, JSON.stringify({ text: current.text }));
+  } catch {
+    return false;
+  }
+  pendingDrafts.delete(to);
+  writeDraft(from, {});
+  return true;
+}
 export function previewState(host, taskId, path) {
   const id = JSON.stringify([host, taskId, path]);
   return {

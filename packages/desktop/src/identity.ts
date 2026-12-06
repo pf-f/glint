@@ -1,4 +1,5 @@
 import type { App } from "electron";
+import { randomUUID } from "node:crypto";
 import { win32 } from "node:path";
 
 export function setDesktopIdentity(
@@ -27,4 +28,21 @@ export function ownsNotificationShortcut(
   } catch {
     return false;
   }
+}
+
+function xmlText(text: string) {
+  return String(text)
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]/gu, "\uFFFD")
+    .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+export function windowsTaskToast(options: { title: string; body: string; silent: boolean }) {
+  // Electron's Windows COM activator matches tag in the launch arguments to
+  // a live Notification's id. The default toast omits those arguments.
+  const id = randomUUID();
+  const toastXml = `<toast launch="type=click&amp;tag=${id}">` +
+    `<visual><binding template="ToastGeneric"><text>${xmlText(options.title)}</text>` +
+    `<text>${xmlText(options.body)}</text></binding></visual>` +
+    (options.silent ? '<audio silent="true"/>' : "") + "</toast>";
+  return { ...options, id, toastXml };
 }
