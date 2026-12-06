@@ -2,11 +2,11 @@ import { build } from "vite";
 import { build as bundleHost } from "esbuild";
 /** Real Electron/Host interaction test. --live adds one short Codex turn in a throwaway workspace. */
 import { execFileSync } from "node:child_process";
-import { _electron } from "@playwright/test";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { _electron, expect } from "@playwright/test";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import assert from "node:assert/strict";
@@ -281,6 +281,34 @@ try {
       draftBeforeReload,
     );
     checks.push("unsent draft with its profile restored after window reload");
+    const folder = page.locator(".folder-choice");
+    const original = await folder.innerText();
+    await page.getByRole("button", { name: "输入目录路径…" }).click();
+    const picker = page.getByRole("dialog");
+    const path = picker.getByRole("textbox", { name: "目录" });
+    const confirm = picker.getByRole("button", { name: "使用此目录" });
+    const target = picker.getByRole("status");
+    await expect(confirm).toBeEnabled();
+    await expect(target.locator("code")).not.toBeEmpty();
+    await path.fill(work + sep + ".");
+    await path.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+    await expect(target).toContainText("检查路径");
+    await expect(confirm).toBeDisabled();
+    await path.press("Enter");
+    await expect(target.locator("code")).toHaveText(await realpath(work));
+    const missing = join(dir, "restored-folder");
+    await path.fill(missing);
+    await path.press("Enter");
+    await expect(picker.getByRole("alert")).toContainText("找不到");
+    await expect(confirm).toBeDisabled();
+    await mkdir(missing);
+    await picker.getByRole("button", { name: "重试" }).click();
+    await expect(target.locator("code")).toHaveText(await realpath(missing));
+    await expect(confirm).toBeEnabled();
+    await picker.getByRole("button", { name: "取消" }).click();
+    assert.equal(await folder.innerText(), original);
+    assert.equal(await page.getByRole("textbox", { name: "任务消息" }).inputValue(), draftBeforeReload);
+    checks.push("directory preview, retry after folder restoration, cancel without changing draft");
     await page.getByRole("textbox", { name: "任务消息" }).fill("");
     checks.push("profile starter populates a draft");
   }
@@ -750,7 +778,7 @@ try {
       await page.getByRole("textbox", { name: "Task message" }).count(),
       0,
     );
-    await page.getByRole("button", { name: "counts.tsv", exact: true }).click();
+    await page.locator(".file-line").getByRole("button", { name: "counts.tsv", exact: true }).click();
     await page.getByRole("cell", { name: "S02", exact: true }).waitFor();
     await page
       .getByRole("button", { name: "Settings", exact: false })

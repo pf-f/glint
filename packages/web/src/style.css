@@ -1294,6 +1294,18 @@ kbd {
   font-size: 11px;
   color: var(--muted);
 }
+.directory-target {
+  padding: 0 20px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  max-height: 20vh;
+  overflow: auto;
+  flex-shrink: 0;
+}
+.directory-target code {
+  color: var(--ink);
+  white-space: pre-wrap;
+}
 .directory-list {
   overflow: auto;
   padding: 8px 20px;
