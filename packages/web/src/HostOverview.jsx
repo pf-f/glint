@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Activity, ArrowRight, Folder, RefreshCw } from "lucide-react";
 import {
   ErrorLine,
@@ -58,30 +58,42 @@ export default function HostOverview({
       clearTimeout(timer);
     };
   }, [host]);
-  const previous = safeRead(key, null),
+  const previous = useMemo(() => safeRead(key, null), [key]),
     data = fresh.value || previous;
-  const tasks = data?.tasks || initialTasks.filter((x) => x.hostId === host);
+  const tasks = useMemo(
+    () => data?.tasks || initialTasks.filter((x) => x.hostId === host),
+    [data?.tasks, initialTasks, host],
+  );
+  const taskById = useMemo(() => new Map(tasks.map((x) => [x.id, x])), [tasks]);
   // User paths are absolute, so the virtual group cannot collide with a directory.
   const scratchGroup = "scratch";
   const projectOf = row => row.isScratch ? scratchGroup : row.projectCwd || row.cwd;
   const scratchLabel = t("无项目聊天", "Chats without a project");
-  const paths = [...new Set(tasks.map(projectOf).filter(Boolean))].sort();
-  const rows = tasks.filter(
-    (x) =>
-      (!project || projectOf(x) === project) &&
-      (!attention || x.attentionState === "needs_you"),
+  const paths = useMemo(() => [...new Set(tasks.map(projectOf).filter(Boolean))].sort(), [tasks]);
+  const rows = useMemo(
+    () =>
+      tasks.filter(
+        (x) =>
+          (!project || projectOf(x) === project) &&
+          (!attention || x.attentionState === "needs_you"),
+      ),
+    [tasks, project, attention],
   );
-  const groups = (data?.groups || []).filter(
-    (g) =>
-      (!project ||
-        g.cwd === project ||
-        tasks.some((x) => x.id === g.sourceTaskId && projectOf(x) === project)) &&
-      (!attention ||
-        g.members?.some((m) =>
-          ["paused_approval", "status_uncertain", "awaiting_manual"].includes(
-            m.status,
-          ),
-        )),
+  const groups = useMemo(
+    () =>
+      (data?.groups || []).filter(
+        (g) =>
+          (!project ||
+            g.cwd === project ||
+            (g.sourceTaskId && taskById.has(g.sourceTaskId) && projectOf(taskById.get(g.sourceTaskId)) === project)) &&
+          (!attention ||
+            g.members?.some((m) =>
+              ["paused_approval", "status_uncertain", "awaiting_manual"].includes(
+                m.status,
+              ),
+            )),
+      ),
+    [data?.groups, project, attention, taskById],
   );
   return (
     <Modal title={t("任务总览", "Task overview")} close={close} wide>

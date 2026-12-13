@@ -1,0 +1,308 @@
+.inspector {
+  position: relative;
+}
+.inspector .pane-bar {
+  min-height: 36px;
+  padding: 5px 12px;
+}
+.inspector .preview-bar {
+  min-height: 34px;
+  padding: 3px 10px;
+}
+.inspector .preview-bar .file-info {
+  padding: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.inspector .pane-bar-note {
+  font-size: 11.5px;
+  color: var(--faint);
+  font-weight: 400;
+}
+.inspector .pane-bar-muted strong {
+  color: var(--muted);
+  font-weight: 540;
+}
+.inspector .file-tabs {
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-1);
+  padding: 5px 8px;
+  gap: 4px;
+}
+.inspector .file-tab {
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 1px 2px;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.inspector .file-tab:hover {
+  background: var(--hover);
+}
+.inspector .file-tab[data-active="true"] {
+  background: var(--surface-0);
+  border-color: var(--line);
+  box-shadow: var(--card-shadow);
+}
+.inspector .file-tab button {
+  border: 0;
+  background: transparent;
+  min-height: 22px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+  border-radius: 4px;
+}
+.inspector .file-tab[data-active="true"] button:first-child {
+  color: var(--ink);
+  font-weight: 560;
+}
+.inspector .file-tab button:last-child {
+  width: 20px;
+  padding: 0;
+  opacity: 0.65;
+}
+.inspector .file-tab button:last-child:hover {
+  opacity: 1;
+  background: var(--hover);
+}
+.inspector .file-line {
+  padding: 0 4px;
+}
+.inspector .file-line[data-active="true"] .file-row {
+  background: var(--accent-wash);
+  color: var(--ink);
+  font-weight: 560;
+}
+.inspector .file-line[data-active="true"] .file-row svg {
+  color: var(--accent-ink);
+}
+.inspector .file-line .icon-button {
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.inspector .file-line:hover .icon-button,
+.inspector .file-line:focus-within .icon-button {
+  opacity: 0.85;
+}
+.inspector .file-line .icon-button:hover {
+  opacity: 1;
+}
+.inspector .paginate {
+  border-top: 1px solid var(--line);
+  padding: 5px 10px;
+}
+.inspector-grip {
+  position: absolute;
+  top: 0;
+  left: -3px;
+  bottom: 0;
+  width: 6px;
+  z-index: 4;
+  cursor: ew-resize;
+  touch-action: none;
+}
+.inspector-grip:hover::after {
+  content: "";
+  position: absolute;
+  inset: 0 2px;
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.inspector-files {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.inspector-files .inspector-tree {
+  flex: 0 1 auto;
+  max-height: 34%;
+  overflow: auto;
+  border-bottom: 1px solid var(--line);
+}
+.inspector-preview {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.inspector-preview > .pane-bar,
+.inspector-preview > .file-tabs,
+.inspector-preview > .file-info,
+.inspector-preview > .zoom-bar,
+.inspector-preview > .paginate,
+.inspector-preview > .error-line {
+  flex: 0 0 auto;
+}
+.inspector-preview > .file-text,
+.inspector-preview > .doc-preview,
+.inspector-preview > .table-scroll,
+.inspector-preview > .media-view,
+.inspector-preview > .pane-empty {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+}
+.inspector-preview .pdf-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.inspector-preview .pdf-viewport {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
+.inspector.fullscreen {
+  inset: var(--topbar-size) 0 0;
+  width: auto !important;
+}
+.diff-file summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  list-style: none;
+  padding: 2px 0;
+}
+.diff-file summary::-webkit-details-marker {
+  display: none;
+}
+.diff-chevron {
+  color: var(--faint);
+  flex: 0 0 auto;
+  transition: transform 120ms ease;
+}
+.diff-file[open] > summary .diff-chevron {
+  transform: rotate(90deg);
+}
+.diff-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+}
+.diff-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink);
+}
+.diff-badge {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font: 600 10px var(--mono);
+  background: var(--tone);
+  color: var(--muted);
+}
+.diff-status-A {
+  background: var(--diff-add-bg);
+  color: var(--diff-add-ink);
+}
+.diff-status-D {
+  background: var(--diff-del-bg);
+  color: var(--diff-del-ink);
+}
+.diff-status-M {
+  background: var(--diff-hunk-bg);
+  color: var(--diff-hunk-ink);
+}
+.diff-stats {
+  display: inline-flex;
+  gap: 5px;
+  font: 11px var(--mono);
+  margin: 0 !important;
+}
+.stat-add {
+  color: var(--diff-add-ink);
+  font-weight: 600;
+}
+.stat-del {
+  color: var(--diff-del-ink);
+  font-weight: 600;
+}
+.diff-open {
+  flex-shrink: 0;
+  font-size: 11px;
+}
+.diff-pre-wrap {
+  position: relative;
+  margin: 8px 0 0;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.diff-pre-wrap::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  pointer-events: none;
+  background: linear-gradient(to right, transparent, var(--surface));
+}
+.diff-file pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 6px 0;
+}
+.diff-line {
+  display: flex;
+  align-items: baseline;
+  padding: 0 18px 0 0;
+  line-height: 1.55;
+  min-width: max-content;
+}
+.diff-line-plain {
+  padding-left: 10px;
+}
+.diff-sign {
+  display: inline-block;
+  flex: 0 0 22px;
+  text-align: center;
+  opacity: 0.78;
+  user-select: none;
+}
+.diff-code {
+  padding-left: 4px;
+}
+.diff-file .add {
+  color: var(--diff-add-ink);
+  background: var(--diff-add-bg);
+}
+.diff-file .del {
+  color: var(--diff-del-ink);
+  background: var(--diff-del-bg);
+}
+.diff-file .diff-hunk {
+  color: var(--diff-hunk-ink);
+  background: var(--diff-hunk-bg);
+  padding-block: 2px;
+}
+.diff-file .diff-meta {
+  color: var(--faint);
+}
+.outputs-empty {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 11.5px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+}

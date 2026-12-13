@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { Check, Search } from "lucide-react";
+import { Check, Loader2, Search } from "lucide-react";
 import { ErrorLine, Field, Select, useT } from "./shared";
 import "./modelPicker.css";
 
@@ -23,7 +23,7 @@ export function ReasoningPicker({ modelId, model, value, onChange }) {
   );
 }
 
-export default function ModelPicker({ models, value, onChange, query, setQuery, allowDefault, loading = false, error, focusOnMount = false }) {
+export default function ModelPicker({ models, value, onChange, query, setQuery, allowDefault, loading = false, error, focusOnMount = false, compact = false }) {
   const t = useT(), listId = useId(), input = useRef(null);
   const composing = useRef(false), committedAt = useRef(null);
   const [cursor, setCursor] = useState(null);
@@ -55,6 +55,7 @@ export default function ModelPicker({ models, value, onChange, query, setQuery, 
     committedAt.current = null;
     if (composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
       ((key === "Enter" || key === "Escape") && sinceCommit >= 0 && sinceCommit <= 50)) {
+      if (key === "Escape") event.preventDefault();
       event.stopPropagation();
       return;
     }
@@ -73,10 +74,10 @@ export default function ModelPicker({ models, value, onChange, query, setQuery, 
   }
   return (
     <div className="model-picker">
-      <div className="picker-selected" aria-live="polite">
+      {!compact && <div className="picker-selected" aria-live="polite">
         <span>{t("已选模型", "Selected model")}</span>
         <strong>{selected?.label || value || (allowDefault ? t("默认模型", "Provider default") : t("尚未选择", "None selected"))}</strong>
-      </div>
+      </div>}
       <div className="picker-search">
         <Search size={14} aria-hidden="true" />
         <input ref={input} type="text" role="combobox" aria-label={t("搜索模型", "Search models")}
@@ -97,7 +98,7 @@ export default function ModelPicker({ models, value, onChange, query, setQuery, 
         {visible.map((item, index) => (
           <div key={item.id} id={listId + "-" + index} role="option" aria-label={item.id || item.label}
             aria-selected={item.id === value} data-model-id={item.id} data-active={index === activeIndex}
-            onMouseDown={(event) => event.preventDefault()} onClick={() => { choose(item); input.current?.focus({ preventScroll: true }); }}>
+            onMouseDown={(event) => event.preventDefault()} onClick={() => { choose(item); if (!compact) input.current?.focus({ preventScroll: true }); }}>
             <span><strong>{item.label || item.id}</strong>
               {item.label && item.id && item.label !== item.id && <code>{item.id}</code>}
               {item.verifiedFree && item.priceCheckedAt && <small>{t("零价核实于", "Zero price checked at")} {new Date(item.priceCheckedAt).toLocaleTimeString()}</small>}
@@ -106,7 +107,7 @@ export default function ModelPicker({ models, value, onChange, query, setQuery, 
           </div>
         ))}
       </div>
-      {loading && <small role="status">{t("正在加载模型…", "Loading models…")}</small>}
+      {loading && <small className="picker-loading" role="status"><Loader2 size={13} className="spin" aria-hidden="true" />{t("正在加载模型…", "Loading models…")}</small>}
       {error && <ErrorLine>{t("无法加载模型列表", "Could not load the model list")} · {error}</ErrorLine>}
       {!loading && !error && !visible.length && <small role="status">{normalized
         ? t("没有匹配的模型", "No matching models") : t("没有已核实的可选模型", "No verified choices available")}</small>}

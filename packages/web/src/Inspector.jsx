@@ -1,26 +1,28 @@
 import { fileTabs, previewState } from "./viewState";
 import { useWheelZoom, dragMedia } from "./MediaControls";
 import CsvRows from "./CsvRows";
-import React, { lazy, Suspense, useEffect, useRef, useState } from "react";
+import "./styles/inspector.css";
+import React, { lazy, memo, Suspense, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  Check,
+  ChevronRight,
   Columns2,
   Copy,
   ExternalLink,
   File,
   FileText,
+  FoldHorizontal,
   Folder,
   FolderOpen,
   GitCompareArrows,
-  Image,
   LockKeyhole,
   Maximize2,
-  Maximize,
   Minus,
   Plus,
   RotateCw,
-  TerminalSquare,
+  UnfoldHorizontal,
   Unlock,
   X,
 } from "lucide-react";
@@ -34,15 +36,23 @@ import {
   useResource,
   useT,
 } from "./shared";
-const Terminal = lazy(() => import("./Terminal")),
-  PdfPreview = lazy(() => import("./PdfPreview")),
+const PdfPreview = lazy(() => import("./PdfPreview")),
   Markdown = lazy(() => import("./Markdown"));
-function Files({ host, task, preview, tick }) {
+function normalizePathKey(cwd, target) {
+  if (!target) return "";
+  const clean = target.replaceAll("\\", "/");
+  if (/^([a-zA-Z]:\/|\/)/.test(clean)) return clean;
+  const base = (cwd || "").replaceAll("\\", "/").replace(/\/+$/, "");
+  return base ? base + "/" + clean.replace(/^\.\//, "") : clean;
+}
+function Files({ host, task, preview, tick, activePath }) {
   const t = useT(),
     [path, setPath] = useState(task.cwd),
     [showHidden, setHidden] = useState(false),
     [counter, reload] = useState(0),
+    [protecting, setProtecting] = useState(""),
     [error, setError] = useState("");
+  const activeKey = normalizePathKey(task.cwd, activePath);
   const dir = useResource(
     host,
     "fs.listDir",
@@ -50,6 +60,8 @@ function Files({ host, task, preview, tick }) {
     tick + counter,
   );
   async function protect(entry) {
+    if (protecting) return;
+    setProtecting(entry.path);
     try {
       const existing = await rpc(host, "fs.getProtectedPaths", {
         taskId: task.id,
@@ -69,6 +81,8 @@ function Files({ host, task, preview, tick }) {
       setError("");
     } catch (e) {
       setError(errText(e));
+    } finally {
+      setProtecting("");
     }
   }
   return (
@@ -100,8 +114,10 @@ function Files({ host, task, preview, tick }) {
           ..
         </button>
       )}
-      {(dir.value?.entries || []).map((entry) => (
-        <div className="file-line" key={entry.path}>
+      {(dir.value?.entries || []).map((entry) => {
+        const entryActive = Boolean(activeKey && entry.path.replaceAll("\\", "/") === activeKey);
+        return (
+        <div className="file-line" data-active={entryActive || undefined} key={entry.path}>
           <button
             className="file-row"
             title={entry.path}
@@ -128,6 +144,7 @@ function Files({ host, task, preview, tick }) {
           {entry.kind === "dir" && !task.readOnly && (
             <IconButton
               icon={entry.isProtected ? LockKeyhole : Unlock}
+              disabled={protecting === entry.path}
               label={
                 entry.isProtected
                   ? t("解除保护", "Remove protection")
@@ -137,7 +154,11 @@ function Files({ host, task, preview, tick }) {
             />
           )}
         </div>
-      ))}
+        );
+      })}
+      {dir.loading && !dir.value && (
+        <p className="pane-empty" role="status">{t("正在读取目录…", "Loading folder…")}</p>
+      )}
       {dir.value && !dir.value.entries.length && (
         <p className="pane-empty">{t("此目录为空", "This folder is empty")}</p>
       )}
@@ -145,7 +166,7 @@ function Files({ host, task, preview, tick }) {
     </>
   );
 }
-function Preview({ host, task, path, refreshTick }) {
+function Preview({ host, task, path, refreshTick, onFile, hasTabs = false }) {
   const saved = React.useMemo(
     () => previewState(host, task.id, path),
     [host, task.id, path],
@@ -157,9 +178,12 @@ function Preview({ host, task, path, refreshTick }) {
     [sort, setSort] = useState(initial.sort ?? null),
     [desc, setDesc] = useState(initial.desc || false),
     [zoom, setZoom] = useState(initial.zoom || 100),
+    [copied, setCopied] = useState(false),
     [externalError, setExternalError] = useState(""),
     [rev, setRev] = useState(0),
-    view = useRef(null);
+    view = useRef(null),
+    copyTimer = useRef(null);
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
   const file = useResource(
     host,
     "fs.readFilePreview",
@@ -214,10 +238,20 @@ function Preview({ host, task, path, refreshTick }) {
       </div>
     );
   const media = data?.kind === "image" || data?.kind === "pdf";
+  const fileMeta = data
+    ? (data.kind === "csv"
+        ? (totalRows ?? "…") + " × " + data.columns.length + " · UTF-8"
+        : niceSize(data.size || 0)) +
+      (data.truncated ? " · " + t("已分片", "Partial preview") : "")
+    : "";
   return (
     <>
-      <div className="pane-bar">
-        <strong title={path}>{baseName(path)}</strong>
+      <div className="pane-bar preview-bar">
+        {hasTabs && fileMeta ? (
+          <span className="file-info" title={path}>{fileMeta}</span>
+        ) : (
+          <strong title={path}>{baseName(path)}</strong>
+        )}
         <div className="right">
           {media && window.glint?.openFile && (
             <IconButton
@@ -235,9 +269,15 @@ function Preview({ host, task, path, refreshTick }) {
             />
           )}
           <IconButton
-            icon={Copy}
-            label={t("复制路径", "Copy path")}
-            onClick={() => navigator.clipboard.writeText(path)}
+            icon={copied ? Check : Copy}
+            label={copied ? t("已复制路径", "Path copied") : t("复制路径", "Copy path")}
+            onClick={() => {
+              navigator.clipboard?.writeText(path).then(() => {
+                setCopied(true);
+                clearTimeout(copyTimer.current);
+                copyTimer.current = setTimeout(() => setCopied(false), 1500);
+              }).catch(() => {});
+            }}
           />
           <IconButton
             icon={RotateCw}
@@ -247,14 +287,14 @@ function Preview({ host, task, path, refreshTick }) {
         </div>
       </div>
       <ErrorLine>{file.error || count.error || externalError}</ErrorLine>
+      {file.loading && !data && (
+        <div className="pane-empty" role="status">
+          <p>{t("正在读取文件…", "Loading file…")}</p>
+        </div>
+      )}
       {data && (
         <>
-          <div className="file-info">
-            {data.kind === "csv"
-              ? (totalRows ?? "…") + " × " + data.columns.length + " · UTF-8"
-              : niceSize(data.size || 0)}
-            {data.truncated && " · " + t("已分片", "Partial preview")}
-          </div>
+          {!hasTabs && <div className="file-info">{fileMeta}</div>}
           {data.kind === "csv" && (
             <>
               <CsvRows
@@ -281,34 +321,36 @@ function Preview({ host, task, path, refreshTick }) {
                   setOffsets([0]);
                 }}
               />
-              <div className="paginate">
-                <IconButton
-                  icon={ArrowLeft}
-                  label={t("上一页", "Previous page")}
-                  onClick={() => setPage((p) => p - 1)}
-                  disabled={!page || file.loading}
-                />
-                <span>{page + 1}</span>
-                <IconButton
-                  icon={ArrowRight}
-                  label={t("下一页", "Next page")}
-                  onClick={() => {
-                    setOffsets([
-                      ...offsets.slice(0, page + 1),
-                      (offsets[page] || 0) + data.rows.length,
-                    ]);
-                    setPage((p) => p + 1);
-                  }}
-                  disabled={!data.hasMore || !data.rows.length || file.loading}
-                />
-              </div>
+              {(page > 0 || data.hasMore) && (
+                <div className="paginate">
+                  <IconButton
+                    icon={ArrowLeft}
+                    label={t("上一页", "Previous page")}
+                    onClick={() => setPage((p) => p - 1)}
+                    disabled={!page || file.loading}
+                  />
+                  <span>{page + 1}</span>
+                  <IconButton
+                    icon={ArrowRight}
+                    label={t("下一页", "Next page")}
+                    onClick={() => {
+                      setOffsets([
+                        ...offsets.slice(0, page + 1),
+                        (offsets[page] || 0) + data.rows.length,
+                      ]);
+                      setPage((p) => p + 1);
+                    }}
+                    disabled={!data.hasMore || !data.rows.length || file.loading}
+                  />
+                </div>
+              )}
             </>
           )}
           {data.kind === "text" && <pre className="file-text">{data.text}</pre>}
           {data.kind === "markdown" && (
             <div className="doc-preview">
               <Suspense fallback={<pre>{data.text}</pre>}>
-                <Markdown text={data.text || ""} />
+                <Markdown text={data.text || ""} cwd={task.cwd} onFile={onFile} />
               </Suspense>
             </div>
           )}
@@ -369,26 +411,30 @@ function Preview({ host, task, path, refreshTick }) {
     </>
   );
 }
-function Outputs({ host, task, artifacts, preview }) {
+function Outputs({ host, task, artifacts, preview, tick }) {
   const t = useT(),
     [revision, setRevision] = useState(0);
   const result = useResource(
     host,
     "fs.changedFiles",
     { taskId: task.id },
-    revision,
+    tick + revision,
   );
   const files = new Map(artifacts.map((path) => [path, { path }]));
   for (const file of result.value?.files || []) files.set(file.path, file);
+  const empty = !result.loading && !files.size;
   return (
     <>
-      <div className="pane-bar">
+      <div className={"pane-bar" + (empty ? " pane-bar-muted" : "")}>
         <strong>{t("本任务的产物", "Task outputs")}</strong>
-        <IconButton
-          icon={RotateCw}
-          label={t("刷新产物", "Refresh outputs")}
-          onClick={() => setRevision((v) => v + 1)}
-        />
+        {empty && <span className="pane-bar-note">· {t("暂无", "None yet")}</span>}
+        <div className="right">
+          <IconButton
+            icon={RotateCw}
+            label={t("刷新产物", "Refresh outputs")}
+            onClick={() => setRevision((v) => v + 1)}
+          />
+        </div>
       </div>
       {[...files.values()].map((file) => (
         <button
@@ -414,84 +460,130 @@ function Outputs({ host, task, artifacts, preview }) {
           )}
         </button>
       ))}
-      {!result.loading && !files.size && (
-        <div className="pane-empty">
-          <FileText size={25} />
-          <p>
-            {t(
-              "暂无已记录的产物。可从文件页浏览当前项目。",
-              "No outputs recorded yet. Browse the project from Files.",
-            )}
-          </p>
-        </div>
-      )}
       <ErrorLine>{result.error}</ErrorLine>
     </>
   );
 }
-function Diff({ host, task, tick }) {
+function patchLines(patch) {
+  const lines = (patch || "").split("\n");
+  if (!lines.some((line) => line.startsWith("@@"))) return lines;
+  return lines.filter(
+    (line) =>
+      !line.startsWith("diff --git ") &&
+      !line.startsWith("index ") &&
+      !line.startsWith("--- ") &&
+      !line.startsWith("+++ "),
+  );
+}
+function diffLineClass(line) {
+  if (
+    line.startsWith("diff --git ") ||
+    line.startsWith("index ") ||
+    line.startsWith("+++") ||
+    line.startsWith("---")
+  )
+    return "diff-meta";
+  if (line.startsWith("@@")) return "diff-hunk";
+  if (line[0] === "+") return "add";
+  if (line[0] === "-") return "del";
+  return "";
+}
+function DiffLine({ line }) {
+  const cls = diffLineClass(line);
+  if (
+    !cls.startsWith("diff-") &&
+    (line[0] === "+" || line[0] === "-" || line[0] === " ")
+  ) {
+    return (
+      <div className={"diff-line " + cls}>
+        <span className="diff-sign">{line[0]}</span>
+        <span className="diff-code">{line.slice(1) || " "}</span>
+      </div>
+    );
+  }
+  return <div className={"diff-line diff-line-plain " + cls}>{line || " "}</div>;
+}
+function Diff({ host, task, tick, preview }) {
   const t = useT(),
     [split, setSplit] = useState(false),
-    d = useResource(host, "fs.gitDiff", { taskId: task.id }, tick);
+    [rev, setRev] = useState(0),
+    d = useResource(host, "fs.gitDiff", { taskId: task.id }, tick + rev);
   return (
     <>
       <div className="pane-bar">
         <strong>{d.value?.branch || t("文件变更", "Changes")}</strong>
-        <IconButton
-          icon={Columns2}
-          label={t("切换并排对比", "Toggle split view")}
-          active={split}
-          onClick={() => setSplit(!split)}
-        />
+        <div className="right">
+          <IconButton
+            icon={Columns2}
+            label={t("切换并排对比", "Toggle split view")}
+            active={split}
+            onClick={() => setSplit(!split)}
+          />
+          <IconButton
+            icon={RotateCw}
+            label={t("刷新变更", "Refresh changes")}
+            onClick={() => setRev((v) => v + 1)}
+          />
+        </div>
       </div>
       <ErrorLine>{d.error}</ErrorLine>
+      {d.loading && !d.value && (
+        <p className="pane-empty" role="status">{t("正在检查变更…", "Checking changes…")}</p>
+      )}
       {(d.value?.files || []).map((f) => (
         <details className="diff-file" key={f.path} open>
           <summary>
-            {f.status} · {f.path}
-            <span>
-              +{f.additions} −{f.deletions}
+            <ChevronRight size={14} className="diff-chevron" aria-hidden="true" />
+            <span className="diff-head">
+              <span className={"diff-badge diff-status-" + (f.status?.[0] || "M")}>{f.status}</span>
+              <span className="diff-path">{f.path}</span>
+              <span className="diff-stats">
+                <b className="stat-add">+{f.additions}</b>{" "}
+                <b className="stat-del">−{f.deletions}</b>
+              </span>
+              {preview && f.status !== "D" && (
+                <button
+                  type="button"
+                  className="link diff-open"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    preview(f.path);
+                  }}
+                >
+                  {t("查看", "View")}
+                </button>
+              )}
             </span>
           </summary>
           {split ? (
             <div className="split-diff">
               {["-", "+"].map((prefix) => (
-                <pre key={prefix}>
-                  {(f.patch || "")
-                    .split("\n")
-                    .filter(
-                      (line) => !line.startsWith(prefix === "-" ? "+" : "-"),
-                    )
-                    .map((line, i) => (
-                      <div
-                        key={i}
-                        className={
-                          line[0] === prefix
-                            ? prefix === "-"
-                              ? "del"
-                              : "add"
-                            : ""
-                        }
-                      >
-                        {line || " "}
-                      </div>
-                    ))}
-                </pre>
+                <div className="diff-pre-wrap" key={prefix}>
+                  <pre>
+                    {patchLines(f.patch)
+                      .filter(
+                        (line) =>
+                          line.startsWith("@@") ||
+                          line.startsWith("+++") ||
+                          line.startsWith("---") ||
+                          !line.startsWith(prefix === "-" ? "+" : "-"),
+                      )
+                      .map((line, i) => (
+                        <DiffLine key={i} line={line} />
+                      ))}
+                  </pre>
+                </div>
               ))}
             </div>
           ) : (
-            <pre>
-              {(f.patch || "").split("\n").map((line, i) => (
-                <div
-                  key={i}
-                  className={
-                    line[0] === "+" ? "add" : line[0] === "-" ? "del" : ""
-                  }
-                >
-                  {line || " "}
-                </div>
-              ))}
-            </pre>
+            <div className="diff-pre-wrap">
+              <pre>
+                {patchLines(f.patch).map((line, i) => (
+                  <DiffLine key={i} line={line} />
+                ))}
+              </pre>
+            </div>
           )}
         </details>
       ))}
@@ -503,7 +595,7 @@ function Diff({ host, task, tick }) {
     </>
   );
 }
-export default function Inspector({
+const Inspector = memo(function Inspector({
   host,
   task,
   tab,
@@ -514,19 +606,31 @@ export default function Inspector({
   tick,
   wide,
   toggleWide,
-  preferredPanels,
+  width,
+  onResize,
   artifacts = [],
 }) {
   const t = useT(),
     [openFiles, setOpenFiles] = useState(() => fileTabs(host, task?.id).read()),
-    [full, setFull] = useState(false);
+    [full, setFull] = useState(false),
+    asideRef = useRef(null);
+  const loadedFor = useRef(host + ":" + (task?.id || ""));
   useEffect(() => {
-    if (task?.id) fileTabs(host, task.id).write(openFiles);
+    const key = host + ":" + (task?.id || "");
+    if (loadedFor.current !== key) {
+      loadedFor.current = key;
+      setOpenFiles(fileTabs(host, task?.id).read());
+    }
+  }, [host, task?.id]);
+  useEffect(() => {
+    const key = host + ":" + (task?.id || "");
+    if (task?.id && loadedFor.current === key) fileTabs(host, task.id).write(openFiles);
   }, [host, task?.id, openFiles]);
   useEffect(() => {
     if (!full) return;
     const escape = (e) => {
-      if (e.key === "Escape") setFull(false);
+      if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229)
+        setFull(false);
     };
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
@@ -535,26 +639,60 @@ export default function Inspector({
     if (path)
       setOpenFiles((old) => (old.includes(path) ? old : [...old, path]));
   }, [path]);
+  const panel = tab === "diff" || tab === "outputs" ? "diff" : "files";
   const tabs = [
-    ["outputs", FileText, t("产物", "Outputs")],
     ["files", Folder, t("文件", "Files")],
-    ["preview", Image, t("预览", "Preview")],
-    ["diff", GitCompareArrows, t("改动", "Diff")],
-    ["terminal", TerminalSquare, t("终端", "Terminal")],
+    ["diff", GitCompareArrows, t("改动", "Changes")],
   ];
-  const order = preferredPanels || [];
-  const priority = (id) =>
-    order.includes(id) ? order.indexOf(id) : order.length;
-  tabs.sort((a, b) => priority(a[0]) - priority(b[0]));
+  function openPreview(p) {
+    setPath(p);
+    setTab("files");
+  }
+  function startResize(event) {
+    if (!onResize || full) return;
+    const target = event.currentTarget;
+    const startX = event.clientX;
+    const startW = asideRef.current?.getBoundingClientRect().width || width || 340;
+    let latest = startW;
+    target.setPointerCapture(event.pointerId);
+    const move = (e) => {
+      latest = Math.round(Math.max(260, Math.min(window.innerWidth * 0.62, startW + startX - e.clientX)));
+      if (asideRef.current) asideRef.current.style.width = latest + "px";
+    };
+    const end = () => {
+      target.onpointermove = null;
+      target.onpointerup = null;
+      target.onpointercancel = null;
+      target.onlostpointercapture = null;
+      if (asideRef.current) asideRef.current.style.width = "";
+      onResize(latest);
+    };
+    target.onpointermove = move;
+    target.onpointerup = end;
+    target.onpointercancel = end;
+    target.onlostpointercapture = end;
+  }
+  const style = !full && !wide && width ? { width: width + "px" } : undefined;
   return (
     <aside
+      ref={asideRef}
+      style={style}
       className={"inspector " + (full ? "fullscreen" : wide ? "expanded" : "")}
     >
+      {!full && onResize && (
+        <div
+          className="inspector-grip"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t("调整工作区宽度", "Resize workspace panel")}
+          onPointerDown={startResize}
+        />
+      )}
       <div className="inspector-heading">
         <strong>{t("工作区", "Workspace")}</strong>
         <div className="right">
           <IconButton
-            icon={Maximize}
+            icon={Maximize2}
             active={full}
             label={
               full
@@ -564,9 +702,13 @@ export default function Inspector({
             onClick={() => setFull(!full)}
           />
           <IconButton
-            icon={Maximize2}
+            icon={wide ? FoldHorizontal : UnfoldHorizontal}
+            active={!full && wide}
             label={t("调宽面板", "Expand panel")}
-            onClick={toggleWide}
+            onClick={() => {
+              if (full) setFull(false);
+              else toggleWide();
+            }}
           />
           <IconButton
             icon={X}
@@ -579,9 +721,9 @@ export default function Inspector({
         {tabs.map(([id, Icon, title]) => (
           <button
             key={id}
-            disabled={id === "terminal" && task?.readOnly}
             onClick={() => setTab(id)}
-            className={id === tab ? "selected" : ""}
+            className={id === panel ? "selected" : ""}
+            aria-pressed={id === panel}
           >
             <Icon size={14} />
             {title}
@@ -599,80 +741,59 @@ export default function Inspector({
           </p>
         </div>
       ) : (
-        <div className="pane-content">
-          {tab === "outputs" && (
-            <Outputs
-              host={host}
-              task={task}
-              artifacts={artifacts}
-              preview={(path) => {
-                setPath(path);
-                setTab("preview");
-              }}
-            />
-          )}
-          {tab === "files" && (
-            <Files
-              key={task.id}
-              host={host}
-              task={task}
-              tick={tick}
-              preview={(p) => {
-                setPath(p);
-                setTab("preview");
-              }}
-            />
-          )}
-          {tab === "preview" && (
+        <div className={"pane-content" + (panel === "files" && path ? " inspector-files" : "")}>
+          {panel === "diff" ? (
             <>
-              {openFiles.length > 0 && (
-                <div className="file-tabs">
-                  {openFiles.map((p) => (
-                    <span key={p} className="file-tab">
-                      <button
-                        className={p === path ? "active" : ""}
-                        onClick={() => setPath(p)}
-                        title={p}
-                      >
-                        {baseName(p)}
-                      </button>
-                      <button
-                        aria-label={t("关闭文件 ", "Close file ") + baseName(p)}
-                        onClick={() => {
-                          const next = openFiles.filter((v) => v !== p);
-                          setOpenFiles(next);
-                          if (path === p) setPath(next.at(-1) || "");
-                        }}
-                      >
-                        <X size={11} />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
-              <Preview
-                key={path}
-                path={path}
-                host={host}
-                task={task}
-                refreshTick={tick}
-              />
+              <Outputs host={host} task={task} artifacts={artifacts} preview={openPreview} tick={tick} />
+              <Diff host={host} task={task} tick={tick} preview={openPreview} />
             </>
-          )}
-          {tab === "diff" && <Diff host={host} task={task} tick={tick} />}
-          {tab === "terminal" && !task.readOnly && (
-            <Suspense fallback={<p>…</p>}>
-              <Terminal
-                key={task.id + ":" + task.cwd}
-                host={host}
-                taskId={task.id}
-                envKey={task.envKey}
-                segmentId={task.activeSegmentId}
-              />
-            </Suspense>
+          ) : (
+            <>
+              <div className="inspector-tree">
+                <Files key={task.id} host={host} task={task} tick={tick} activePath={path} preview={openPreview} />
+              </div>
+              {!!path && <div className="inspector-preview">
+                {openFiles.length > 0 && (
+                  <div className="file-tabs">
+                    {openFiles.map((p) => (
+                      <span key={p} className="file-tab" data-active={p === path}>
+                        <button
+                          className={p === path ? "active" : ""}
+                          onClick={() => setPath(p)}
+                          title={p}
+                        >
+                          {baseName(p)}
+                        </button>
+                        <button
+                          aria-label={t("关闭文件 ", "Close file ") + baseName(p)}
+                          onClick={() => {
+                            const next = openFiles.filter((v) => v !== p);
+                            setOpenFiles(next);
+                            if (path === p) setPath(next.at(-1) || "");
+                          }}
+                        >
+                          <X size={11} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <Preview
+                  key={host + ":" + task.id + ":" + path}
+                  path={path}
+                  host={host}
+                  task={task}
+                  refreshTick={tick}
+                  onFile={openPreview}
+                  hasTabs={openFiles.length > 0}
+                />
+              </div>}
+            </>
           )}
         </div>
       )}
     </aside>
   );
-}
+});
+
+export default Inspector;

@@ -28,7 +28,7 @@ export function providerScanFixture() {
     binaryPath: "/" + host + "/bin/" + id,
     installed: host === "local" || id !== "opencode", version: "1.2.3",
     binaryCheckedAt: "2026-12-01T06:01:02Z", authCheckedAt: "2026-12-01T02:01:02Z",
-    authState: id === "codex" ? "ready" : "unknown",
+    authState: id === "codex" ? host === "remote" ? "needs_login" : "ready" : "unknown",
     billingRoute: id === "opencode" ? "official_free_only" : "native_chatgpt",
   }));
   return {

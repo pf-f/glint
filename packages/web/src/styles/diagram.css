@@ -1,0 +1,32 @@
+.markdown .diagram {
+  min-inline-size: 0;
+  overflow: clip;
+}
+.diagram-viewport {
+  contain: inline-size;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+.diagram-viewport:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.diagram-scale[hidden] {
+  display: none;
+}
+.diagram-scale:not([hidden]) {
+  display: flex;
+  min-height: 24px;
+  padding: 2px 7px;
+  margin: -8px -5px 2px auto;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+.diagram-scale:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}

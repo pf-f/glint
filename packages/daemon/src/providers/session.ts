@@ -1,9 +1,4 @@
 import { version as clientVersion } from "../../package.json";
-import { fileURLToPath } from "node:url";
-import { setTimeout as delay } from "node:timers/promises";
-import { mkdir, stat, realpath, rm } from "node:fs/promises";
-import { createHash } from "node:crypto";
-import { join, sep } from "node:path";
 import { applyExecutionEnv } from "../profiles/activation.ts";
 import { type Dict, type Provider, type Hooks, fail } from "./common.ts";
 import { guardCommand, protectedEdit } from "./guard.ts";
@@ -14,29 +9,29 @@ import {
   codexFileProposals,
   fileApprovalScope,
 } from "./codex-file-changes.ts";
-import { openCodeHistoryRuntime, restrictOpenCodeCatalog, verifyOpenCodeChoices } from "./opencode-history.ts";
-import { officialFreeModels, requireFree } from "./free.ts";
-import {
-  codexEnvironment,
-  codexGroupingScope,
-  legacyCodexIdentity,
-} from "./state.ts";
-import { stdioRpc } from "./rpc.ts";
+import { requireFree, sessionFreeModels } from "./free.ts";
+import { legacyCodexIdentity } from "./state.ts";
+import { nativeError, stdioRpc } from "./rpc.ts";
+import { codexQuota } from "./quota.ts";
 import { prepareProtectedCodex, removeCodexScratch } from "./codex-protected.ts";
-import { prepareAgyStorage, openCodePersonalPaths } from "./mac-acp-storage.ts";
+import { negotiateAcp } from "./session-acp.ts";
+import { codexAppServerArgs, negotiateCodex, prepareCodexEnv, retryCodexAccountRouting } from "./session-codex.ts";
+import { antigravityArgs, openAntigravity } from "./session-antigravity.ts";
+import { bypassOpenCodeProxy, openCodeEnv, openOpenCode, restoreOpenCodeActivationEnv, verifyOpenCodeDispatch } from "./session-opencode.ts";
 import { allowWorkspaceDeletion, workspaceReadScope } from "./permissions.ts";
+import { codexTurnParameters } from "./codex-turn.ts";
 
 import { attachmentLimits, attachmentText, supportedImage } from "../../../core/src/attachments.ts";
+import { TaskError, type FrozenAttachment as Snapshot, type TurnOptions } from "../../../protocol/src/tasks.ts";
+import { verifyHostAttachment } from "../attachment-upload.ts";
 
-export interface FrozenAttachment {
-  name: string;
-  bytesBase64: string;
-  mimeType?: string;
-}
+export type FrozenAttachment = Snapshot |
+  (Pick<Snapshot, "name" | "bytesBase64" | "mimeType"> & { storage?: undefined });
 export function blocks(
   text: string,
   attachments: FrozenAttachment[],
   provider: Provider,
+  host?: { dataDir: string; isolated?: boolean },
 ) {
   const items: Dict[] = [
     provider === "codex"
@@ -48,9 +43,24 @@ export function blocks(
       !a ||
       typeof a.bytesBase64 !== "string" ||
       typeof a.name !== "string" ||
-      a.bytesBase64.length > 4 * Math.ceil(attachmentLimits.fileBytes / 3)
+      a.bytesBase64.length > 4 * Math.ceil(attachmentLimits.inlineFileBytes / 3)
     )
       throw fail("附件不是可核对的冻结快照。", "ERR_ATTACHMENT_UNSUPPORTED");
+    if (a.storage === "host_file") {
+      if (!host || host.isolated)
+        throw fail("当前隔离环境无法读取执行机附件。", "ERR_ATTACHMENT_ISOLATED");
+      let path: string;
+      try { path = verifyHostAttachment(host.dataDir, a); }
+      catch (error) {
+        if (error instanceof TaskError) throw fail(error.message, error.code);
+        throw fail("执行机上的附件无法读取，请重新选择。", "ERR_ATTACHMENT_UPLOAD_MISSING");
+      }
+      const content = "附件仅提供执行机路径。请按需使用现有文件工具读取，不要修改或执行附件。无法读取时请告知用户。\n" +
+        JSON.stringify({ name: a.name, path, mimeType: a.mimeType, size: a.size, sha256: a.sha256 });
+      items.push(provider === "codex" ? { type: "text", text: content, text_elements: [] }
+        : { type: "text", text: content });
+      continue;
+    }
     const bytes = Buffer.from(a.bytesBase64, "base64");
     if (bytes.toString("base64") !== a.bytesBase64)
       throw fail("附件快照编码无效。", "ERR_ATTACHMENT_UNSUPPORTED");
@@ -86,47 +96,6 @@ export function blocks(
   }
   return items;
 }
-function modelOptions(session: Dict) {
-  const picker = (session.configOptions || []).find(
-    (o: Dict) => o.id === "model" || o.category === "model",
-  );
-  const choices: Dict[] = (picker?.options || []).flatMap(
-    (x: Dict) => x.options || [x],
-  );
-  const offered: Dict[] = session.models?.availableModels || [];
-  const options = new Map<string, string>();
-  for (const x of offered) options.set(x.modelId, x.name || x.modelId);
-  for (const x of choices) options.set(x.value, x.name || x.value);
-  return {
-    picker,
-    choices,
-    options,
-    current: picker?.currentValue || session.models?.currentModelId,
-  };
-}
-function reasoningLevels(values: unknown[], defaultLevel?: unknown) {
-  const reasoningEfforts = [...new Set(values.filter((v): v is string =>
-    typeof v === "string" && v.length > 0 && v !== "default"))];
-  return {
-    reasoningEfforts,
-    supportsReasoning: reasoningEfforts.length > 0,
-    ...(typeof defaultLevel === "string" && reasoningEfforts.includes(defaultLevel)
-      ? { defaultReasoningEffort: defaultLevel } : {}),
-  };
-}
-function acpThoughtOption(config: Dict) {
-  return config.configOptions?.find((o: Dict) =>
-    o.category === "thought_level" || o.id === "thought_level" || o.id === "reasoning_effort");
-}
-function acpLevels(config: Dict) {
-  const option = acpThoughtOption(config);
-  const choices: Dict[] = (option?.options || []).flatMap((o: Dict) => o.options || [o]);
-  return reasoningLevels(choices.map(o => o.value), option?.defaultValue);
-}
-function requireEffort(level: unknown, model?: Dict) {
-  if (level != null && level !== "" && !model?.reasoningEfforts?.includes(level))
-    throw fail("助理未提供该模型的这档推理强度，请重新选择。", "ERR_REASONING_UNAVAILABLE");
-}
 function approved(val: any) {
   const decision = typeof val === "object" ? val?.decision : val;
   return [true, "accept", "approved", "allow_once", "allow", "once"].includes(
@@ -134,102 +103,6 @@ function approved(val: any) {
   );
 }
 const clientInfo = { name: "glint", title: "Glint", version: clientVersion };
-async function openCodeEnv(dir: string, model: string | undefined, p: Dict) {
-  const scope = JSON.stringify([
-    p.storageScopeId ?? p.branchId ?? p.segmentId ?? p.cwd,
-    p.permissionMode ?? "",
-    p.protectedPaths ?? [],
-    ...(p.collaborationProtection === "trusted" ? ["trusted"] : []),
-  ]);
-  const home = p.historyRuntime?.home ?? join(
-    dir,
-    "provider-state",
-    "free-opencode",
-    createHash("sha256").update(scope).digest("hex").slice(0, 32),
-  );
-  await mkdir(home, { recursive: true, mode: 0o700 });
-  const env: NodeJS.ProcessEnv = {};
-  for (const k of [
-    "PATH",
-    "LANG",
-    "LC_ALL",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "SystemRoot",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "HTTPS_PROXY",
-    "HTTP_PROXY",
-    "https_proxy",
-    "http_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-  ])
-    if (process.env[k]) env[k] = process.env[k];
-  env.HOME = home;
-  if (process.platform === "win32") {
-    env.USERPROFILE = home;
-    env.APPDATA = join(home, "AppData", "Roaming");
-    env.LOCALAPPDATA = join(home, "AppData", "Local");
-    await Promise.all(
-      [env.APPDATA, env.LOCALAPPDATA].map((dir) =>
-        mkdir(dir, { recursive: true }),
-      ),
-    );
-  }
-  for (const k of [
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "OPENCODE_CONFIG_DIR",
-  ]) {
-    env[k] = join(home, k.toLowerCase());
-    await mkdir(env[k]!, { recursive: true, mode: 0o700 });
-  }
-  Object.assign(env, {
-    OPENCODE_DISABLE_AUTOUPDATE: "true",
-    OPENCODE_DISABLE_PROJECT_CONFIG: "true",
-    OPENCODE_DISABLE_EXTERNAL_SKILLS: "true",
-    OPENCODE_CONFIG_CONTENT: JSON.stringify({
-      enabled_providers: ["opencode"],
-      ...(model ? { model, small_model: model } : {}),
-      permission: trustedReview(p) ? {
-        "*": "deny",
-        read: "ask",
-        external_directory: "deny",
-      } : {
-        "*": p.permissionMode === "full_access" ? "allow" : "ask",
-        ...(p.permissionMode === "workspace_auto" &&
-        p.protectInstallDelete === false
-          ? { read: "allow" }
-          : {}),
-        task: "deny",
-        websearch: "deny",
-        generate_image: "deny",
-      },
-      ...(model
-        ? {
-            agents: {
-              title: { model },
-              compaction: { model },
-              summary: { model },
-            },
-          }
-        : {}),
-      share: "disabled",
-      plugin: [],
-    }),
-  });
-  if (p.historyRuntime) {
-    env.OPENCODE_DB = p.historyRuntime.database;
-    await restrictOpenCodeCatalog(p.binaryPath, p.cwd, env, model!);
-  }
-  return env;
-}
 export async function session(
   dataDir: string,
   p: Dict,
@@ -238,41 +111,15 @@ export async function session(
 ) {
   const macGuarded = process.platform === "darwin" && (p.protectedPaths?.length || p.parallelIsolation ||
     (p.permissionMode === "read_only" && !trustedReview(p) && !diagnostic));
-  if (macGuarded && p.providerId === "antigravity" && !diagnostic) {
-    const scope = await prepareAgyStorage(p.binaryPath, p.cwd, p.vendorSessionId);
-    const cleanup = () => rm(scope.scratch, {recursive:true,force:true});
-    try {
-      const handle = await openProviderSession(dataDir, {...p, agyStorage:scope, vendorSessionId:scope.id}, hooks, diagnostic);
-      return {...handle, close:async () => { try { await handle.close(); } finally { await cleanup(); } }};
-    } catch (e) { await cleanup(); throw e; }
+  const open = (params: Dict, prices?: Set<string>) =>
+    openProviderSession(dataDir, params, hooks, diagnostic, prices);
+  if (p.providerId === "antigravity")
+    return openAntigravity(p, macGuarded && !diagnostic, open, hooks.signal);
+  if (p.providerId === "opencode") {
+    hooks.onStartupStage?.("pricing");
+    return openOpenCode(p, diagnostic, macGuarded, open, hooks.signal);
   }
-  if (macGuarded && p.providerId === "opencode")
-    p = {...p, openCodePersonalPaths:await openCodePersonalPaths(p.binaryPath,p.cwd)};
-  if (p.providerId === "opencode" && p.openCodeHistory === "personal" && !diagnostic) {
-    const prices = await officialFreeModels();
-    requireFree(p.modelId, prices);
-    const runtime = await openCodeHistoryRuntime(p.binaryPath,p.cwd);
-    try {
-      const handle = await openProviderSession(dataDir,{...p, historyRuntime:runtime},hooks,diagnostic,prices);
-      return {...handle, close:async () => { try { await handle.close(); } finally { await runtime.close(); } }};
-    } catch (error) { await runtime.close(); throw error; }
-  }
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await openProviderSession(dataDir, p, hooks, diagnostic);
-    } catch (error) {
-      // This account/read error can stay cached for the lifetime of app-server.
-      // openProviderSession has already closed it; no thread or turn was sent.
-      if (
-        p.providerId !== "codex" ||
-        (error as Dict)?.code !== "ERR_CODEX_ACCOUNT_ROUTING" ||
-        attempt >= 3 ||
-        hooks.signal?.aborted
-      )
-        throw error;
-      await delay(400 * attempt, undefined, { signal: hooks.signal });
-    }
-  }
+  return p.providerId === "codex" ? retryCodexAccountRouting(hooks, () => open(p)) : open(p);
 }
 
 async function openProviderSession(
@@ -285,12 +132,16 @@ async function openProviderSession(
   const provider = p.providerId as Provider;
   await validateCollaborationLaunch(p);
   const codex = provider === "codex";
+  const attachmentHost = {
+    dataDir,
+    isolated: trustedReview(p) || (process.platform !== "darwin" &&
+      (!!p.parallelIsolation || !!p.protectedPaths?.length || (p.permissionMode === "read_only" && !codex))),
+  };
   const legacyId = legacyCodexIdentity(p);
   if (legacyId && diagnostic)
     throw fail("旧版会话仅可由明确的恢复动作打开。", "ERR_BRANCH_UNAVAILABLE");
-  if (provider === "opencode") hooks.onStartupStage?.("pricing");
   const free =
-    provider === "opencode" ? openingPrices ?? await officialFreeModels() : new Set<string>();
+    provider === "opencode" ? openingPrices ?? await sessionFreeModels(hooks.signal) : new Set<string>();
   const priceCheckedAt = provider === "opencode" ? new Date().toISOString() : undefined;
   if (provider === "opencode" && !diagnostic) requireFree(p.modelId, free);
   hooks.onStartupStage?.("launch");
@@ -300,28 +151,7 @@ async function openProviderSession(
       : undefined;
   let env = { ...(privateEnv ?? process.env) };
   if (p.executionEnv) env = await applyExecutionEnv(env, p.executionEnv, p);
-  if (privateEnv) {
-    // Activate interpreters without importing a different provider configuration
-    // or billing route through environment activation scripts.
-    for (const key of Object.keys(env)) {
-      if (
-        /^(?:OPENCODE_|XDG_|HOME$|USERPROFILE$|APPDATA$|LOCALAPPDATA$)/i.test(
-          key,
-        )
-      ) {
-        if (privateEnv[key] === undefined) delete env[key];
-        else env[key] = privateEnv[key];
-      }
-    }
-    for (const [key, value] of Object.entries(privateEnv)) {
-      if (
-        /^(?:OPENCODE_|XDG_|HOME$|USERPROFILE$|APPDATA$|LOCALAPPDATA$)/i.test(
-          key,
-        )
-      )
-        env[key] = value;
-    }
-  }
+  if (privateEnv) restoreOpenCodeActivationEnv(env, privateEnv);
   for (const name of [
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
@@ -332,34 +162,8 @@ async function openProviderSession(
     "GOOGLE_GENAI_USE_VERTEXAI",
   ])
     delete env[name];
-  let groupingScope: string | undefined;
-  if (codex) {
-    delete env.CODEX_HOME;
-    delete env.CODEX_SQLITE_HOME;
-    const personal = await codexEnvironment();
-    Object.assign(env, personal);
-    groupingScope = codexGroupingScope(personal);
-  }
-  const args = codex
-    ? [
-        "app-server",
-        "--listen",
-        "stdio://",
-        "-c",
-        'model_provider="openai"',
-      ]
-    : provider === "opencode"
-      ? ["acp"]
-      : [
-          "acp",
-          ...(p.permissionMode === "full_access"
-            ? ["--dangerously-skip-permissions"]
-            : ["--sandbox"]),
-          "--include-default-customizations=false",
-          "--disable-telemetry",
-          ...(p.agyStorage ? ["--process-per-session", "--gemini-dir", p.agyStorage.gemini,
-            "--log-file", join(p.agyStorage.scratch, "acp.log")] : []),
-        ];
+  const groupingScope = codex ? await prepareCodexEnv(env) : undefined;
+  const args = codex ? codexAppServerArgs() : provider === "opencode" ? ["acp"] : antigravityArgs(p);
   if (trustedReview(p) && p.mcpServers?.length)
     throw fail("普通评审不启用外部场景工具。", "ERR_LOCK_UNSUPPORTED");
   const activeTools: Dict[] = diagnostic ? [] : (p.mcpServers ?? []);
@@ -429,7 +233,6 @@ async function openProviderSession(
     : undefined;
   if (protectedCodex)
     args.push("-c", "sqlite_home=" + JSON.stringify(protectedCodex.scratch));
-  const expectedCodexId = p.vendorSessionId || protectedCodex?.threadId;
   const guarded = await guardCommand(
     p.cwd,
     p.protectedPaths || [],
@@ -454,31 +257,26 @@ async function openProviderSession(
     throw fail("已停止。", "ERR_CANCELLED");
   }
   const launchEnv = { ...env, ...guarded.env };
-  if (process.platform === "win32" && p.collaborationProtection === "trusted" &&
-      !launchEnv.HTTPS_PROXY && !launchEnv.HTTP_PROXY && !launchEnv.https_proxy && !launchEnv.http_proxy) {
+  // PSEC already checked the endpoint (including an explicit disabled
+  // result) when creating its network policy. Do not read a second setting.
+  const windowsGuarded = process.platform === "win32" && !!guarded.env?.GLINT_PRIVATE_PSEC_COUNT;
+  if (process.platform === "win32" && !windowsGuarded && (p.collaborationProtection === "trusted" || provider === "opencode") &&
+      !launchEnv.HTTPS_PROXY && !launchEnv.HTTP_PROXY && !launchEnv.https_proxy && !launchEnv.http_proxy &&
+      !launchEnv.ALL_PROXY && !launchEnv.all_proxy) {
     const configured = await windowsProxyForProvider(launchEnv);
     if (configured) launchEnv.HTTPS_PROXY = launchEnv.HTTP_PROXY = configured;
   }
-  if (
-    provider === "opencode" &&
-    (launchEnv.HTTPS_PROXY || launchEnv.HTTP_PROXY || launchEnv.https_proxy || launchEnv.http_proxy)
-  ) {
-    // The ACP client calls OpenCode's own local server. Windows may insert
-    // the user's proxy when constructing the guarded launch environment.
-    const bypass = [launchEnv.no_proxy, launchEnv.NO_PROXY, "127.0.0.1", "localhost", "::1", "[::1]"]
-      .flatMap((value) => (value ?? "").split(","))
-      .map((value) => value.trim())
-      .filter(Boolean);
-    launchEnv.no_proxy = launchEnv.NO_PROXY = [...new Set(bypass)].join(",");
-  }
+  if (provider === "opencode") bypassOpenCodeProxy(launchEnv, windowsGuarded);
   let vendorSessionId = "",
     turnId = "",
     text = "",
     closed = false,
     active = false,
+    turnFinished = false,
     cancelRequested = false,
     modelId = "";
   let acpPromptInFlight = false;
+  let dispatchCheck: AbortController | undefined;
   let dispatchPriceCheckedAt: string | undefined;
   const cancelPermissions = new Set<() => void>();
   const fileProposals = codexFileProposals();
@@ -517,6 +315,7 @@ async function openProviderSession(
         : {}),
     });
   }
+  let quota: ReturnType<typeof codexQuota>;
   const rpc = stdioRpc(
     guarded.command,
     guarded.args,
@@ -720,6 +519,10 @@ async function openProviderSession(
         emit("provider.unsupported_request", { method });
         throw Error("unsupported client request");
       }
+      if (codex && method === "account/rateLimits/updated") {
+        if (!legacyId) quota = codexQuota(params) ?? quota;
+        return;
+      }
       if (!active) return; // Old ACP history may replay while loading a session.
       if (method === "turn/started") {
         turnId = params.turn?.id || turnId;
@@ -730,7 +533,28 @@ async function openProviderSession(
         (!turnId || params.turn?.id === turnId)
       ) {
         const status = params.turn?.status;
+        turnFinished = true;
         fileProposals.clear();
+        let error: string | undefined;
+        let errorCode: string | undefined;
+        if (status !== "completed" && status !== "interrupted") {
+          const raw = params.turn?.error;
+          const rawMsg = typeof raw === "string"
+            ? raw
+            : typeof raw?.message === "string"
+              ? raw.message
+              : typeof raw?.error === "string"
+                ? raw.error
+                : "";
+          if (rawMsg) {
+            const classified = nativeError(rawMsg);
+            errorCode = classified.code === "ERR_PROVIDER_REJECTED" ? "ERR_PROVIDER_TURN_FAILED" : classified.code;
+            error = classified.code === "ERR_PROVIDER_REJECTED" ? rawMsg.slice(0, 300) : classified.message;
+          } else {
+            error = "助理回合失败。";
+            errorCode = "ERR_PROVIDER_TURN_FAILED";
+          }
+        }
         finish?.({
           status:
             status === "completed"
@@ -741,7 +565,8 @@ async function openProviderSession(
           text,
           vendorSessionId,
           vendorTurnId: turnId,
-          error: status === "failed" ? "助理回合失败。" : undefined,
+          error,
+          errorCode,
         });
       }
       if (
@@ -762,10 +587,20 @@ async function openProviderSession(
         text = String(params.item.text ?? "");
         if (text) emit("agent.delta", { text });
       }
+      // Completed plan text is canonical; the native delta stream is provisional.
+      if (method === "item/completed" && params.item?.type === "plan" &&
+          params.turnId === turnId && params.threadId === vendorSessionId && typeof params.item.text === "string") {
+        const plan = params.item.text.trim();
+        if (plan && !text.trimEnd().endsWith(plan)) {
+          const delta = (text ? "\n\n" : "") + plan;
+          text += delta;
+          emit("agent.delta", { text: delta });
+        }
+      }
       if (
         (method === "item/started" || method === "item/completed") &&
         params.item &&
-        !["agentMessage", "userMessage", "reasoning"].includes(params.item.type)
+        !["agentMessage", "userMessage", "reasoning", "plan"].includes(params.item.type)
       ) {
         const item = params.item;
         if (item.type === "fileChange") {
@@ -843,318 +678,39 @@ async function openProviderSession(
         });
     },
   );
-  // A cold OpenCode initializes and then loads its catalogue in separate ACP calls.
-  // Bound the whole handshake; a later model-selection check gets its own budget.
-  const openCodeStartupMs = 90_000;
-  let openingDeadline: number | undefined = performance.now() + openCodeStartupMs;
-  const startupCall = (method: string, params: Dict) => {
-    if (provider !== "opencode") return rpc.call(method, params);
-    const timeout = openingDeadline === undefined
-      ? openCodeStartupMs
-      : Math.max(1, Math.ceil(openingDeadline - performance.now()));
-    return rpc.call(method, params, timeout);
-  };
-  let pinAcpModel: (() => Promise<void>) | undefined;
-  let confirmedReasoningEffort: string | undefined;
-  let offeredModels: Dict[] = [],
-    billingRoute = "unknown",
-    loadSession = false;
-  try {
-    hooks.onStartupStage?.("initialize");
-    const init = await startupCall(
-      "initialize",
-      codex
-        ? { clientInfo, capabilities: {} }
-        : { protocolVersion: 1, clientCapabilities: {}, clientInfo },
-    ).catch((error) => {
-      if (protectedCodex && error?.windowsAccessDenied)
-        throw fail(
-          "Codex 在 Windows 目录保护下初始化时因访问被拒绝而退出（系统错误 5）。可能无法访问所需的本地文件。目录保护仍有效，本回合未发送。",
-          "ERR_LOCK_UNSUPPORTED",
-        );
-      throw error;
-    });
-    if (codex) {
-      hooks.onStartupStage?.("account");
-      rpc.notify("initialized");
-      // Both calls read metadata from this initialized process. Start/resume
-      // still requires the checked ChatGPT route AND the exact offered model.
-      const account = rpc.call("account/read", { refreshToken: false });
-      const catalog = rpc.call("model/list", { limit: 100 });
-      // On an auth failure close() rejects any still-pending catalogue read.
-      void catalog.catch(() => {});
-      const acct = await account;
-      if (acct.account?.type !== "chatgpt")
-        throw fail(
-          "请在此执行机以 ChatGPT 登录 Codex。",
-          "ERR_PROVIDER_AUTH_REQUIRED",
-        );
-      billingRoute = "native_chatgpt";
-      const models = await catalog;
-      offeredModels = (models.data || []).map((m: Dict) => ({
-        id: m.model || m.id,
-        label: m.displayName || m.model || m.id,
-        isDefault: !!m.isDefault,
-        ...reasoningLevels((m.supportedReasoningEfforts || []).map((v: Dict) => v.reasoningEffort), m.defaultReasoningEffort),
-        source: "native",
-      }));
-      modelId =
-        p.modelId ||
-        offeredModels.find((m) => m.isDefault)?.id ||
-        offeredModels[0]?.id;
-      if (!modelId || !offeredModels.some((m) => m.id === modelId))
-        throw fail("执行机的 Codex 未提供所选模型。", "ERR_MODEL_UNAVAILABLE");
-      if (!diagnostic) {
-        requireEffort(p.reasoningEffort, offeredModels.find(m => m.id === modelId));
-        hooks.onStartupStage?.("session");
-        const params = {
-          cwd: p.cwd,
-          model: modelId,
-          ...(p.capabilityProbe ? { ephemeral: true } : {}),
-          modelProvider: "openai",
-          approvalPolicy:
-            p.permissionMode === "full_access"
-              ? "never"
-              : p.permissionMode === "read_only" ||
-                  (p.permissionMode === "workspace_auto" &&
-                    p.protectInstallDelete !== false)
-                ? "untrusted"
-                : "on-request",
-          sandbox:
-            p.permissionMode === "full_access"
-              ? "danger-full-access"
-              : p.permissionMode === "read_only"
-                ? "read-only"
-                : "workspace-write",
-          ...(p.reasoningEffort
-            ? { config: { model_reasoning_effort: p.reasoningEffort } }
-            : {}),
-        };
-        if (expectedCodexId && !protectedCodex?.rollout) {
-          const read = await rpc.call("thread/read", {
-            threadId: expectedCodexId,
-            includeTurns: false,
-          });
-          if (typeof read.thread?.path === "string" && read.thread.path.split(sep).includes("archived_sessions"))
-            throw fail("这条 Codex 会话已归档，请先在 Codex 中恢复。", "ERR_BRANCH_UNAVAILABLE");
-          if (read.thread?.id !== expectedCodexId ||
-              (read.thread?.cwd && await realpath(read.thread.cwd) !== await realpath(p.cwd)))
-            throw fail(
-              "Codex 未确认选定的个人会话和工作目录。",
-              "ERR_BRANCH_IDENTITY_CHANGED",
-            );
-        }
-        const start = expectedCodexId
-          ? await rpc.call("thread/resume", { ...params, threadId: expectedCodexId })
-          : await rpc.call("thread/start", params);
-        vendorSessionId = start.thread?.id;
-        if (expectedCodexId && vendorSessionId !== expectedCodexId)
-          throw fail(
-            "Codex 未恢复选定的助理会话。",
-            "ERR_BRANCH_IDENTITY_CHANGED",
-          );
-        if (start.modelProvider && start.modelProvider !== "openai")
-          throw fail(
-            "Codex 未确认 OpenAI 订阅线路。",
-            "ERR_BRANCH_IDENTITY_CHANGED",
-          );
-        if (start.model !== modelId)
-          throw fail(
-            "助理返回的模型与已选模型不一致。",
-            "ERR_MODEL_UNAVAILABLE",
-          );
-        if (typeof start.reasoningEffort === "string") {
-          if (p.reasoningEffort && start.reasoningEffort !== p.reasoningEffort)
-            throw fail("Codex 回报的推理强度与选择不符。", "ERR_REASONING_UNAVAILABLE");
-          confirmedReasoningEffort = start.reasoningEffort;
-        }
-      }
-      loadSession = true;
-    } else {
-      if (init.protocolVersion !== 1)
-        throw fail("不支持的 ACP 版本。", "ERR_PROVIDER_PROTOCOL");
-      if (
-        typeof init.agentInfo?.name === "string" &&
-        !(provider === "opencode" ? /opencode/i : /antigravity/i).test(
-          init.agentInfo.name,
-        )
-      )
-        throw fail(
-          "所选程序与预期的助理身份不符。",
-          "ERR_BRANCH_IDENTITY_CHANGED",
-        );
-      loadSession = init.agentCapabilities?.loadSession === true;
-      if (
-        !init.agentCapabilities?.mcpCapabilities?.http &&
-        mcpServers.some((t) => t.type === "http")
-      ) {
-        const candidates = [
-          "./profiles/_runtime/mcp-http.cjs",
-          "../../../../profiles/_runtime/mcp-http.cjs",
-        ].map((s) => fileURLToPath(new URL(s, import.meta.url)));
-        let bridge: string | undefined;
-        for (const path of candidates)
-          if (
-            await stat(path)
-              .then((s) => s.isFile())
-              .catch(() => false)
-          ) {
-            bridge = path;
-            break;
-          }
-        if (!bridge)
-          throw fail(
-            "找不到随 Host 发布的 HTTP MCP 适配器。",
-            "ERR_MCP_UNSUPPORTED",
-          );
-        for (const [i, tool] of mcpServers.entries())
-          if (tool.type === "http")
-            mcpServers[i] = {
-              name: tool.name,
-              command: process.execPath,
-              args: [bridge, tool.url],
-              env: [{ name: "ELECTRON_RUN_AS_NODE", value: "1" }],
-            };
-      }
-      if (p.vendorSessionId && !loadSession)
-        throw fail("此助理不支持恢复该会话。", "ERR_RESUME_UNSUPPORTED");
-      hooks.onStartupStage?.("session");
-      const setup = await startupCall(
-        p.vendorSessionId ? "session/load" : "session/new",
-        {
-          cwd: p.cwd,
-          mcpServers,
-          ...(p.vendorSessionId ? { sessionId: p.vendorSessionId } : {}),
-        },
-      ).catch((error: Dict) => {
-        if (
-          provider === "opencode" && process.platform === "win32" &&
-          guarded.env?.HTTPS_PROXY && error?.rpcServerUnavailable
-        ) {
-          throw fail(
-            "OpenCode 的本机服务在 Windows 代理隔离下不可达。",
-            "ERR_PROVIDER_NETWORK",
-          );
-        }
-        throw error;
-      });
-      if (
-        p.vendorSessionId &&
-        setup.sessionId != null &&
-        setup.sessionId !== p.vendorSessionId
-      )
-        throw fail("ACP 返回了不同的助理会话。", "ERR_BRANCH_IDENTITY_CHANGED");
-      // A valid LoadSessionResponse does not require sessionId. Its JSON-RPC
-      // response is correlated with this exact session/load request.
-      vendorSessionId = p.vendorSessionId || setup.sessionId;
-      const m = modelOptions(setup);
-      if (p.historyRuntime) verifyOpenCodeChoices(m.options.keys(), p.modelId);
-      offeredModels = [...m.options]
-        .filter(([id, label]) =>
-          provider === "opencode"
-            ? free.has(id)
-            : /gemini/i.test(id + " " + label),
-        )
-        .map(([id, label]) => ({
-          id,
-          label,
-          isDefault: m.current === id,
-          verifiedFree: free.has(id),
-          ...(free.has(id) ? { priceCheckedAt } : {}),
-          ...(m.current === id ? acpLevels(setup) : {}),
-          source: "native",
-        }));
-      modelId =
-        p.modelId ||
-        offeredModels.find((x) => x.isDefault)?.id ||
-        offeredModels[0]?.id;
-      if (provider === "opencode") billingRoute = "official_free_only";
-      else billingRoute = "native_acp_gemini";
-      // ACP thought levels describe only the currently selected model. Inspect
-      // another model inside this disposable diagnostic session, never a user's thread.
-      if (diagnostic && m.picker && (provider === "opencode" || acpThoughtOption(setup))) {
-        for (const model of offeredModels) {
-          if (model.id === m.current || !m.choices.some(c => c.value === model.id)) continue;
-          const selected = await startupCall("session/set_config_option", {
-            sessionId: vendorSessionId, configId: m.picker.id, value: model.id,
-          }).catch(() => undefined);
-          if (selected && modelOptions(selected).current === model.id)
-            Object.assign(model, acpLevels(selected));
-        }
-      }
-      if (!diagnostic) {
-        hooks.onStartupStage?.("model");
-        if (!modelId || !offeredModels.some((x) => x.id === modelId))
-          throw fail("助理未提供符合本次线路的模型。", "ERR_MODEL_UNAVAILABLE");
-        if (provider === "opencode") requireFree(modelId, free);
-        let activeConfig = setup;
-        const staleAck = (message: string, code: string) =>
-          Object.assign(fail(message, code), { staleSelectionAck: true });
-        const pinEffort = async () => {
-          const option = acpThoughtOption(activeConfig);
-          requireEffort(p.reasoningEffort, acpLevels(activeConfig));
-          if (!p.reasoningEffort) return;
-          if (option.currentValue !== p.reasoningEffort) {
-            activeConfig = await startupCall("session/set_config_option", {
-              sessionId: vendorSessionId, configId: option.id, value: p.reasoningEffort,
-            });
-            if (modelOptions(activeConfig).current !== modelId ||
-                acpThoughtOption(activeConfig)?.currentValue !== p.reasoningEffort)
-              throw staleAck("助理未确认选定的模型和推理强度。", "ERR_REASONING_UNAVAILABLE");
-          }
-          confirmedReasoningEffort = p.reasoningEffort;
-        };
-        const configureRoute = async (pinModel: boolean) => {
-          if (!pinModel) return pinEffort();
-          if (m.picker && m.choices.some((c) => c.value === modelId)) {
-            const v = await startupCall("session/set_config_option", {
-              sessionId: vendorSessionId,
-              configId: m.picker.id,
-              value: modelId,
-            });
-            if (
-              !v.configOptions?.some(
-                (o: Dict) => o.id === m.picker.id && o.currentValue === modelId,
-              )
-            )
-              throw staleAck("模型选择缺少确认。", "ERR_MODEL_UNAVAILABLE");
-            activeConfig = v;
-          } else {
-            const selected = await startupCall("session/set_model", {
-              sessionId: vendorSessionId,
-              modelId,
-            });
-            const actual = selected?.modelId ?? selected?.currentModelId;
-            if (actual !== undefined && actual !== modelId)
-              throw fail("助理未确认选定模型。", "ERR_MODEL_UNAVAILABLE");
-            activeConfig = selected ?? {};
-          }
-          await pinEffort();
-        };
-        const confirmRoute = async (pinModel: boolean) => {
-          try {
-            await configureRoute(pinModel);
-          } catch (error) {
-            // OpenCode 2.4 may reply with the previous selection. Reapply the
-            // full route once; only an exact native ACK may release the prompt.
-            if (!(error as Dict).staleSelectionAck || !m.picker ||
-                cancelRequested || hooks.signal?.aborted) throw error;
-            await delay(150, undefined, { signal: hooks.signal });
-            await configureRoute(true);
-          }
-        };
-        pinAcpModel = () => confirmRoute(true);
-        await confirmRoute(m.current !== modelId);
-      }
+  const negotiation = await (async () => {
+    // During startup there is no session to interrupt yet. Closing the child
+    // rejects its pending RPC immediately, even when initialize never replies.
+    const cancelStartup = () => {
+      cancelRequested = true;
+      void rpc.close().catch(() => {});
+    };
+    hooks.signal?.addEventListener("abort", cancelStartup, { once: true });
+    try {
+      if (hooks.signal?.aborted) throw fail("已停止。", "ERR_CANCELLED");
+      const route = codex
+        ? await negotiateCodex(rpc, p, hooks, diagnostic, clientInfo, protectedCodex)
+        : await negotiateAcp(rpc, p, hooks, diagnostic, clientInfo, mcpServers, free, priceCheckedAt,
+            windowsGuarded, () => cancelRequested);
+      if (hooks.signal?.aborted) throw fail("已停止。", "ERR_CANCELLED");
+      if (!diagnostic && !route.vendorSessionId)
+        throw fail("助理缺少会话回执。", "ERR_PROVIDER_PROTOCOL");
+      return route;
+    } catch (e) {
+      await rpc.close();
+      await removeCodexScratch(protectedCodex);
+      if (hooks.signal?.aborted) throw fail("已停止。", "ERR_CANCELLED");
+      if ((e as Dict)?.code === "ERR_PROVIDER_TIMEOUT")
+        throw fail("助理启动超时，消息尚未发送。", "ERR_PROVIDER_STARTUP_TIMEOUT");
+      throw e;
+    } finally {
+      hooks.signal?.removeEventListener("abort", cancelStartup);
     }
-    if (!diagnostic && !vendorSessionId)
-      throw fail("助理缺少会话回执。", "ERR_PROVIDER_PROTOCOL");
-    openingDeadline = undefined;
-  } catch (e) {
-    await rpc.close();
-    await removeCodexScratch(protectedCodex);
-    throw e;
-  }
+  })();
+  if (codex && diagnostic && p.checkQuota)
+    quota = await rpc.call("account/rateLimits/read", {}, 5000).then(codexQuota).catch(() => undefined) ?? quota;
+  ({ vendorSessionId, modelId } = negotiation);
+  const { confirmedReasoningEffort, offeredModels, billingRoute, loadSession, pinAcpModel, verifiedIdle } = negotiation;
   if (!diagnostic) emit("provider.session", {
     vendorSessionId, modelId, processId:rpc.processId,
     ...(p.reasoningEffort ? { requestedReasoningEffort:p.reasoningEffort } : {}),
@@ -1163,7 +719,11 @@ async function openProviderSession(
   const interrupt = async () => {
     cancelRequested = true;
     for (const stop of cancelPermissions) stop();
-    if (!active || closed) return;
+    if (!active || closed || turnFinished) return;
+    if (dispatchCheck) {
+      dispatchCheck.abort();
+      return;
+    }
     if (codex) {
       if (turnId)
         await rpc.call(
@@ -1184,7 +744,12 @@ async function openProviderSession(
     offeredModels,
     billingRoute,
     loadSession,
+    verifiedIdle,
+    get quota() { return quota; },
     interrupt,
+    canSteer: codex
+      ? () => active && !!turnId && !cancelRequested && !turnFinished && !closed
+      : undefined,
     steer: codex
       ? async (prompt: string, attachments: FrozenAttachment[] = []) => {
           if (!active || !turnId || cancelRequested)
@@ -1192,7 +757,7 @@ async function openProviderSession(
           const result = await rpc.call("turn/steer", {
             threadId: vendorSessionId,
             expectedTurnId: turnId,
-            input: blocks(prompt, attachments, provider),
+            input: blocks(prompt, attachments, provider, attachmentHost),
           });
           if (result.turnId !== turnId)
             throw fail(
@@ -1208,11 +773,16 @@ async function openProviderSession(
       await rpc.close();
       await removeCodexScratch(protectedCodex);
     },
-    send: async (prompt: string, attachments: FrozenAttachment[] = []) => {
+    send: async (prompt: string, attachments: FrozenAttachment[] = [], options?: TurnOptions) => {
       if (diagnostic || active || closed || hooks.signal?.aborted)
         throw fail("该段无法投递新回合。", "ERR_SEGMENT_UNAVAILABLE");
-      const content = blocks(prompt, attachments, provider);
+      if (options && !codex) throw fail("仅 Codex 支持此回合选项。", "ERR_TURN_OPTION_UNAVAILABLE");
+      const turnParams = codex
+        ? codexTurnParameters(offeredModels.find((m: Dict) => m.id === modelId)!, p.reasoningEffort || confirmedReasoningEffort, options)
+        : {};
+      const content = blocks(prompt, attachments, provider, attachmentHost);
       active = true;
+      turnFinished = false;
       toolStarts.clear();
       fileProposals.clear();
       text = "";
@@ -1220,13 +790,12 @@ async function openProviderSession(
       cancelRequested = false;
       try {
         if (provider === "opencode") {
+          dispatchCheck = new AbortController();
           try {
-            await pinAcpModel?.();
-          } catch (e: any) {
-            throw fail(e.message, e.code || "ERR_MODEL_UNAVAILABLE");
+            dispatchPriceCheckedAt = await verifyOpenCodeDispatch(modelId, pinAcpModel, dispatchCheck.signal);
+          } finally {
+            dispatchCheck = undefined;
           }
-          requireFree(modelId, await officialFreeModels());
-          dispatchPriceCheckedAt = new Date().toISOString();
         }
         if (cancelRequested || hooks.signal?.aborted)
           throw fail("投递前已停止。", "ERR_CANCELLED");
@@ -1240,12 +809,13 @@ async function openProviderSession(
             threadId: vendorSessionId,
             model: modelId,
             input: content,
+            ...turnParams,
             ...(p.reasoningEffort ? { effort:p.reasoningEffort } : {}),
           });
           turnId = started.turn?.id || turnId;
           if (!turnId)
             throw fail("未收到回合标识。", "ERR_PROVIDER_PROTOCOL", "unknown");
-          if (cancelRequested) await interrupt();
+          if (cancelRequested && !turnFinished) await interrupt().catch(() => {});
           return await end;
         }
         acpPromptInFlight = true;
@@ -1254,6 +824,20 @@ async function openProviderSession(
           { sessionId: vendorSessionId, prompt: content },
           0,
         );
+        const acpFailed = end.stopReason !== "cancelled" && end.stopReason !== "end_turn";
+        let acpError: string | undefined;
+        let acpErrorCode: string | undefined;
+        if (acpFailed) {
+          const rawReason = String(end.error?.message || end.error || end.stopReason || "");
+          const classified = rawReason ? nativeError(rawReason) : undefined;
+          if (classified && classified.code !== "ERR_PROVIDER_REJECTED") {
+            acpError = classified.message;
+            acpErrorCode = classified.code;
+          } else {
+            acpError = end.stopReason ? `助理未完成回复 (${end.stopReason})。` : "助理回合失败。";
+            acpErrorCode = "ERR_PROVIDER_TURN_FAILED";
+          }
+        }
         return {
           status:
             end.stopReason === "cancelled"
@@ -1264,6 +848,7 @@ async function openProviderSession(
           vendorSessionId,
           text,
           stopReason: end.stopReason,
+          ...(acpError ? { error: acpError, errorCode: acpErrorCode } : {}),
         };
       } finally {
         active = false;

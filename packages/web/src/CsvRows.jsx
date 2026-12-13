@@ -17,23 +17,32 @@ export default function CsvRows({
   useEffect(() => {
     const el = ref.current;
     el.scrollTop = initialScroll;
+    let saveTimer = null;
+    let pendingScroll = null;
     function update() {
-      setRange({
-        top: Math.max(0, Math.floor((el.scrollTop - 35) / height)),
-        size: Math.ceil(el.clientHeight / height) + 1,
-      });
+      const top = Math.max(0, Math.floor((el.scrollTop - 35) / height));
+      const size = Math.ceil(el.clientHeight / height) + 1;
+      setRange((old) => (old.top === top && old.size === size ? old : { top, size }));
     }
     const observer = new ResizeObserver(update);
     observer.observe(el);
     update();
     const scrolled = () => {
       update();
-      save.current?.(el.scrollTop);
+      pendingScroll = el.scrollTop;
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(() => {
+        const value = pendingScroll;
+        pendingScroll = null;
+        if (value != null) save.current?.(value);
+      }, 200);
     };
     el.addEventListener("scroll", scrolled, { passive: true });
     return () => {
       observer.disconnect();
       el.removeEventListener("scroll", scrolled);
+      clearTimeout(saveTimer);
+      if (pendingScroll != null) save.current?.(pendingScroll);
     };
   }, []);
   const start = Math.max(0, range.top - overscan),

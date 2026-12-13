@@ -3,6 +3,23 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { type Dict, fail } from "./common.ts";
 
+// A cold ACP client may load the catalogue during any handshake step. All
+// steps in one handshake share the same budget. Never use this for prompts.
+export const startupMs = 90_000;
+export async function callDuringStartup(
+  rpc: Pick<ReturnType<typeof stdioRpc>, "call">, deadline: number, method: string, params: Dict,
+) {
+  const remaining = Math.ceil(deadline - performance.now());
+  if (remaining > 0) {
+    try {
+      return await rpc.call(method, params, remaining);
+    } catch (e) {
+      if ((e as Dict)?.code !== "ERR_PROVIDER_TIMEOUT") throw e;
+    }
+  }
+  throw fail("助理启动超时，消息尚未发送。", "ERR_PROVIDER_STARTUP_TIMEOUT");
+}
+
 export function nativeError(value: string) {
   if (/rate.?limit|quota|429|usage limit|exhausted|capacity/i.test(value))
     return fail(
@@ -24,6 +41,17 @@ export function nativeError(value: string) {
     return fail("无法连接模型服务。", "ERR_PROVIDER_NETWORK", "unknown");
   return fail("助理未接受请求。", "ERR_PROVIDER_REJECTED", "rejected");
 }
+
+// Only the fatal line carries evidence of a denied resource. Earlier warnings
+// may identify other files. Never return a line, local path or account name.
+export function windowsAccessFailure(stderr: string) {
+  const line = /^Error:[^\r\n]*\(os error 5\)[ \t]*$/im.exec(stderr)?.[0];
+  if (!line) return;
+  if (/\binstallation_id\b/i.test(line)) return "installation";
+  if (/\bthread-writer-locks\b/i.test(line)) return "writer";
+  return "unspecified";
+}
+
 export function stdioRpc(
   binary: string,
   args: string[],
@@ -68,8 +96,9 @@ export function stdioRpc(
     const err = fail(reason.message, "ERR_PROVIDER_DISCONNECTED", "unknown");
     // CLI startup warnings can also contain OS error 5. Preserve only a
     // fatal access-denied marker, never native diagnostics or personal paths.
-    if (process.platform === "win32" && /^Error:[^\r\n]*\(os error 5\)\s*$/im.test(stderr))
-      Object.assign(err, { windowsAccessDenied: true });
+    const denied = process.platform === "win32" && windowsAccessFailure(stderr);
+    if (denied)
+      Object.assign(err, { windowsAccessDenied: true, windowsAccessTarget: denied });
     for (const v of pending.values()) v.reject(err);
     pending.clear();
     onExit(err);

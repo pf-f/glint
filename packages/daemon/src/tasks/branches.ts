@@ -85,6 +85,7 @@ export function taskBranches(store: Store) {
     launch: FrozenLaunch,
     mode: string = "auto",
     id?: string,
+    healthyOnly = false,
   ): BranchChoice {
     if (!["auto", "new", "resume"].includes(mode) || (id && mode !== "resume"))
       throw new TaskError(
@@ -116,7 +117,8 @@ export function taskBranches(store: Store) {
           taskId,
           launch.providerId,
         )
-        .find((r) => sameWorktree(taskId, JSON.parse(r.config), launch) && sameEnvironment(JSON.parse(r.config), launch));
+        .find((r) => (!healthyOnly || r.health === "healthy") &&
+          sameWorktree(taskId, JSON.parse(r.config), launch) && sameEnvironment(JSON.parse(r.config), launch));
       if (row && row.health !== "healthy")
         throw new TaskError("ERR_BRANCH_UNAVAILABLE", "上次的会话需要核实。请在交接设置中选择恢复或新开会话。");
     }

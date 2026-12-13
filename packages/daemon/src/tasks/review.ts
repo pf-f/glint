@@ -22,7 +22,7 @@ export function reviewEvidence(store: Store) {
     )
       throw new TaskError("ERR_INVALID", "历史分页参数无效。");
     const manual =
-      "e.type='user.message' AND json_extract(e.payload,'$.handoffId') IS NULL AND COALESCE(json_extract(e.payload,'$.parallelGenerated'),0)=0";
+      "e.type='user.message' AND (json_extract(e.payload,'$.handoffId') IS NULL OR json_extract(e.payload,'$.silent')) AND COALESCE(json_extract(e.payload,'$.parallelGenerated'),0)=0";
     const query = p.taskId
       ? `SELECT e.seq,e.id,e.ts,json_extract(e.payload,'$.text') text FROM events e WHERE e.taskId=? AND ${manual} AND e.seq<? ORDER BY e.seq DESC LIMIT ?`
       : `SELECT e.seq,e.id,e.ts,t.goal text FROM tasks t JOIN events e ON e.seq=(SELECT min(e.seq) FROM events e WHERE e.taskId=t.id AND ${manual}) WHERE t.workspaceId=? AND t.archived=0 AND NOT EXISTS(SELECT 1 FROM parallelMembers m WHERE m.taskId=t.id) AND e.seq<? ORDER BY e.seq DESC LIMIT ?`;
@@ -80,7 +80,7 @@ export function reviewEvidence(store: Store) {
       `SELECT d.segmentId,d.id,d.envelope FROM events e
       JOIN deliveries d ON d.id=json_extract(e.payload,'$.dispatchId')
       WHERE e.taskId=? AND d.state='rejected'
-      AND (d.handoffId IS NULL OR (e.type='delivery.draft_available' AND json_extract(e.payload,'$.reason')='codex_writer_busy'))
+      AND (d.handoffId IS NULL OR json_extract(d.envelope,'$.silent') OR (e.type='delivery.draft_available' AND json_extract(e.payload,'$.reason')='codex_writer_busy'))
       AND (e.type='delivery.draft_available' OR (e.type='delivery.rejected'
         AND json_extract(d.envelope,'$.behavior') IN ('queue','interrupt')
         AND json_extract(e.payload,'$.reason') IN ('previous_turn_ended','user_stop','host_restart','interrupt_unconfirmed')

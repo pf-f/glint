@@ -31,6 +31,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import type { HostConnection } from "../../daemon/src/transport";
 import { badgeBitmap } from "./badge";
+import { revealWindow, TaskNavigation, WindowsTaskToasts, type TaskTarget } from "./windows-toasts";
 import { ownsNotificationShortcut, setDesktopIdentity, windowsTaskToast } from "./identity";
 
 const launchClock = { entry: Date.now(), ready: 0, window: 0, navigation: 0 };
@@ -80,9 +81,18 @@ type Media = {
 const media = new Map<string, Media>();
 const remoteCache = new Map<string, any>();
 const label = (zh: string, en: string) => (lang === "en" ? en : zh);
+let windowsToasts: WindowsTaskToasts | undefined;
+const taskNavigation = new TaskNavigation(({ hostId, taskId, focusApproval }) => {
+  notify(hostId, "desktop.openTask", { taskId, focusApproval });
+});
+function openNotification(target: TaskTarget) {
+  if (quitting) return;
+  show();
+  taskNavigation.select(target);
+}
 function showNotice(
   options: { title: string; body: string; silent: boolean },
-  onClick?: () => void,
+  target?: TaskTarget,
 ) {
   if (process.platform === "win32" &&
       !ownsNotificationShortcut(app.getPath("appData"), process.execPath, shell.readShortcutLink)) {
@@ -93,10 +103,15 @@ function showNotice(
     return;
   }
   if (!Notification.isSupported()) return;
-  const notice = new Notification(
-    process.platform === "win32" && onClick ? windowsTaskToast(options) : options,
-  );
-  if (onClick) notice.on("click", onClick);
+  const toast = windowsToasts && target ? windowsTaskToast(options) : undefined;
+  const notice = new Notification(toast ?? options);
+  if (target && toast && windowsToasts) {
+    const routes = windowsToasts;
+    void routes.remember(toast.id, target);
+    notice.once("click", () => void routes.click(toast.id));
+    // A timed-out banner fires close but may still be in Notification Center.
+    notice.once("failed", () => void routes.forget(toast.id));
+  } else if (target) notice.once("click", () => openNotification(target));
   notice.show();
 }
 function notify(hostId: string, method: string, params: any) {
@@ -119,11 +134,25 @@ function notify(hostId: string, method: string, params: any) {
           : label("Glint · 任务更新", "Glint · Task update"),
       body: params.payload?.title || label("点此查看任务", "Open this task"),
       silent: prefs.sound === false,
-    }, () => {
-      show();
-      notify(hostId, "desktop.openTask", { taskId: params.taskId });
+    }, {
+      hostId,
+      taskId: params.taskId,
+      focusApproval: params.type === "approval.requested" || params.type === "question.requested",
     });
   }
+}
+let localDisconnected = false;
+function scheduleLocalReconnect(attempt = 0) {
+  if (quitting || connected?.ws.readyState === 1) return;
+  clearTimeout(retry);
+  const delayMs = Math.min(5000, Math.round(700 * Math.pow(1.6, attempt)));
+  retry = setTimeout(() => {
+    if (quitting || connected?.ws.readyState === 1) return;
+    acquire().catch(() => {
+      if (!quitting && connected?.ws.readyState !== 1)
+        scheduleLocalReconnect(Math.min(attempt + 1, 6));
+    });
+  }, delayMs);
 }
 async function acquire() {
   if (connected?.ws.readyState === 1) return connected;
@@ -149,25 +178,12 @@ async function acquire() {
           () => {
             if (connected === session) {
               connected = null;
+              localDisconnected = true;
               notify("local", "host.connectionState", {
                 state: "disconnected",
                 hostId: "local",
               });
-              if (!quitting) {
-                clearTimeout(retry);
-                retry = setTimeout(
-                  () =>
-                    acquire()
-                      .then(() =>
-                        notify("local", "host.connectionState", {
-                          state: "connected",
-                          hostId: "local",
-                        }),
-                      )
-                      .catch(() => {}),
-                  700,
-                );
-              }
+              if (!quitting) scheduleLocalReconnect(0);
             }
           },
         );
@@ -197,6 +213,14 @@ async function acquire() {
           });
         }
         connected = session;
+        clearTimeout(retry);
+        if (localDisconnected) {
+          localDisconnected = false;
+          notify("local", "host.connectionState", {
+            state: "connected",
+            hostId: "local",
+          });
+        }
         return session;
       } catch (e: any) {
         last = e;
@@ -335,28 +359,38 @@ async function offlineIndex(host: string) {
     catch { return undefined; }
   }
 }
-function trusted(e: any) {
-  if (
-    !win ||
-    e.sender !== win.webContents ||
-    e.senderFrame !== win.webContents.mainFrame ||
-    e.senderFrame.url.split("#")[0] !== pathToFileURL(web()).href
-  )
-    throw Error("ERR_UNTRUSTED_WINDOW");
+function fromWorkbench(e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) {
+  return !!win && e.sender === win.webContents &&
+    e.senderFrame === win.webContents.mainFrame &&
+    e.senderFrame.url.split("#")[0] === pathToFileURL(web()).href;
+}
+function trusted(e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) {
+  if (!fromWorkbench(e)) throw Error("ERR_UNTRUSTED_WINDOW");
 }
 const quoteShell = (x: string) => "'" + x.replaceAll("'", "'\\''") + "'";
 function openWindowsTerminal(program: string, args: string[], env: Record<string, string> = {}) {
+  const quote = (value: string) => "'" + value.replaceAll("'", "''") + "'";
+  const setup = Object.entries(env).map(([key, value]) =>
+    "[Environment]::SetEnvironmentVariable(" + [key, value, "Process"].map(quote).join(",") + ")",
+  );
+  const command = [...setup, "& " + [program, ...args].map(quote).join(" ")].join("; ");
+  return openWindowsPowerShell(command);
+}
+async function openWindowsPowerShell(command: string) {
   const system = process.env.SystemRoot || "C:\\Windows";
-  const quote = (v: string) => "'" + v.replaceAll("'", "''") + "'";
-  const prefix = Object.entries(env).map(([key, value]) => "$env:" + key + "=" + quote(value) + "; ").join("");
-  const command = prefix + "& " + [program, ...args].map(quote).join(" ");
-  const child = spawn(path.join(system, "System32/WindowsPowerShell/v1.0/powershell.exe"),
-    ["-NoLogo", "-NoProfile", "-NoExit", "-Command", command],
-    { detached: true, stdio: "ignore", windowsHide: false });
-  return new Promise<{opened:boolean;command:string}>((resolve) => {
-    child.once("spawn", () => { child.unref(); resolve({opened:true,command}); });
-    child.once("error", () => resolve({opened:false,command}));
-  });
+  const powershell = path.join(system, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const encoded = Buffer.from(command, "utf16le").toString("base64");
+  const shellArgs = ["-NoLogo", "-NoProfile", "-NoExit", "-EncodedCommand", encoded];
+  const launch = (binary: string, args: string[], windowsVerbatimArguments = false) =>
+    new Promise<boolean>((resolve) => {
+      const child = spawn(binary, args, { stdio: "ignore", windowsHide: true, windowsVerbatimArguments });
+      child.once("spawn", () => { child.unref(); resolve(true); });
+      child.once("error", () => resolve(false));
+    });
+  const opened = await launch("wt.exe", ["-w", "new", "new-tab", powershell, ...shellArgs]) ||
+    await launch(path.join(system, "System32/cmd.exe"),
+      ["/d", "/s", "/c", 'start "" "' + powershell + '" ' + shellArgs.join(" ")], true);
+  return { opened, command };
 }
 async function openTerminalCommand(command: string) {
   if (process.platform !== "darwin") return { command, opened: false };
@@ -419,10 +453,7 @@ async function openDemo() {
 }
 function show() {
   if (!win) void makeWindow();
-  else {
-    win.show();
-    win.focus();
-  }
+  else revealWindow(win);
   app.dock?.show();
 }
 function syncBadge(n: number) {
@@ -450,33 +481,40 @@ function refreshMenu() {
       {
         label: label("停止本机任务并退出…", "Stop local tasks and quit…"),
         click: async () => {
-          const c = await acquire();
-          const tasks = await c.call("task.list", {});
-          const names = (tasks.tasks || [])
-            .filter((t: any) =>
-              ["working", "needs_you"].includes(t.attentionState),
-            )
-            .map((t: any) => t.title)
-            .join("\n");
-          const v = await dialog.showMessageBox({
-            type: "warning",
-            message: label(
-              "停止本机任务并退出？",
-              "Stop local tasks and quit?",
-            ),
-            detail:
-              names ||
-              label("本机后台服务将关闭。", "The local Host will stop."),
-            buttons: [
-              label("取消", "Cancel"),
-              label("停止并退出", "Stop and quit"),
-            ],
-            cancelId: 0,
-            defaultId: 0,
-          });
-          if (v.response === 1) {
-            quitting = true;
-            await c.call("system.shutdown", { stopRunningTasks: true });
+          try {
+            const c = await acquire();
+            const tasks = await c.call("task.list", {});
+            const names = (tasks.tasks || [])
+              .filter((t: any) =>
+                ["working", "needs_you"].includes(t.attentionState),
+              )
+              .map((t: any) => t.title)
+              .join("\n");
+            const v = await dialog.showMessageBox({
+              type: "warning",
+              message: label(
+                "停止本机任务并退出？",
+                "Stop local tasks and quit?",
+              ),
+              detail:
+                names ||
+                label("本机后台服务将关闭。", "The local Host will stop."),
+              buttons: [
+                label("取消", "Cancel"),
+                label("停止并退出", "Stop and quit"),
+              ],
+              cancelId: 0,
+              defaultId: 0,
+            });
+            if (v.response === 1) {
+              quitting = true;
+              try {
+                await c.call("system.shutdown", { stopRunningTasks: true });
+              } catch {}
+              app.quit();
+            }
+          } catch {
+            quitting = false;
             app.quit();
           }
         },
@@ -556,9 +594,15 @@ async function makeWindow() {
         w.hide();
         return;
       }
-      const count = await rpc("local", "system.ping", {})
-        .then((v) => v.activeTasksCount + (v.openTerminalsCount || 0))
-        .catch(() => null);
+      const pingHost = connected?.ws.readyState === 1
+        ? Promise.race([
+            connected.call("system.ping", {}).then(
+              (v: any) => v.activeTasksCount + (v.openTerminalsCount || 0),
+            ),
+            sleep(1500).then(() => null),
+          ]).catch(() => null)
+        : Promise.resolve(0);
+      const count = await pingHost;
       if (count === 0) {
         app.quit();
         return;
@@ -576,10 +620,14 @@ async function makeWindow() {
     })();
   });
   win.on("closed", () => {
+    taskNavigation.reset();
     win = null;
   });
   // Negotiate the local Host while the workbench loads. The renderer can
   // still edit a draft with a slow Host. Its RPCs share this same handshake.
+  win.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
+    if (isMainFrame && !isSameDocument) taskNavigation.reset();
+  });
   win.webContents.once("did-start-loading", () => void acquire().catch(() => {}));
   launchClock.navigation = Date.now();
   await win.loadFile(web());
@@ -683,9 +731,25 @@ else {
         },
       );
       protocol.handle("glint-media", mediaResponse);
+      ipcMain.on("glint:events-ready", (e) => {
+        if (fromWorkbench(e)) taskNavigation.subscribe();
+      });
       ipcMain.handle("glint:rpc", (e, h, m, p) => {
         trusted(e);
-        return rpc(h, m, p);
+        if (m === "host.authenticateSsh") throw Error("ERR_FORBIDDEN");
+        return rpc(h, m, p).catch(error => {
+          if (typeof error?.code === "string" && error.code !== "ERR_RPC" && /^ERR_[A-Z0-9_]+$/.test(error.code) &&
+              !error.message.startsWith(error.code))
+            throw Error(error.code + ": " + error.message);
+          throw error;
+        });
+      });
+      ipcMain.handle("glint:hostAuthenticateSsh", (e, hostId, credential, kind, deployKey) => {
+        trusted(e);
+        if (typeof hostId !== "string" || typeof credential !== "string" ||
+            !["password", "passphrase"].includes(kind) || typeof deployKey !== "boolean")
+          throw Error("ERR_SSH_CREDENTIAL");
+        return rpc("local", "host.authenticateSsh", { hostId, credential, kind, deployKey });
       });
       ipcMain.handle("glint:version", (e) => {
         trusted(e);
@@ -726,11 +790,14 @@ else {
           const hosts = await rpc("local", "host.list", {}),
             entry = hosts.hosts.find((item: any) => item.id === h);
           if (!entry) throw Error("ERR_HOST_NOT_FOUND");
+          const identity = entry.glintIdentityFile || entry.identityFile;
+          const idOnly = entry.glintIdentityFile ? ["-o", "IdentitiesOnly=yes"] : [];
           if (process.platform === "win32")
             return openWindowsTerminal("ssh.exe", [
               "-t", "-o", "StrictHostKeyChecking=yes",
               ...(entry.port ? ["-p", String(entry.port)] : []),
-              ...(entry.identityFile ? ["-i", entry.identityFile] : []),
+              ...idOnly,
+              ...(identity ? ["-i", identity] : []),
               entry.sshTarget, command,
             ]);
           const hasSharedSession = await new Promise<boolean>((resolve) =>
@@ -752,8 +819,9 @@ else {
             "ssh -t -o StrictHostKeyChecking=yes " +
             (hasSharedSession ? "-o ControlPath=~/.ssh/glint-%C " : "") +
             (entry.port ? "-p " + Number(entry.port) + " " : "") +
-            (entry.identityFile
-              ? "-i " + quoteShell(entry.identityFile) + " "
+            (entry.glintIdentityFile ? "-o IdentitiesOnly=yes " : "") +
+            (identity
+              ? "-i " + quoteShell(identity) + " "
               : "") +
             quoteShell(entry.sshTarget) +
             " " +
@@ -788,8 +856,27 @@ else {
             : dest.providerId === "opencode" ? [dest.cwd, "--session", dest.vendorSessionId] : null;
           if (!argv) throw Error("ERR_PROVIDER_UNKNOWN");
           const command = "cd " + quoteShell(dest.cwd) + " && " + [dest.binary, ...argv].map(quoteShell).join(" ");
-          if (host !== "local") return { opened:false, command };
-          if (process.platform === "win32") return {opened:false,command: "Set-Location -LiteralPath '" + String(dest.cwd).replaceAll("'","''") + "'\n& " + [dest.binary,...argv].map(v=>"'"+String(v).replaceAll("'","''")+"'").join(" ")};
+          if (host !== "local") {
+            const { hosts } = await rpc("local", "host.list", {});
+            const entry = hosts.find((item: any) => item.id === host);
+            if (!entry?.sshTarget) throw Error("ERR_HOST_NOT_FOUND");
+            const identity = entry.glintIdentityFile || entry.identityFile;
+            const args = [
+              "-t", "-o", "StrictHostKeyChecking=yes",
+              ...(entry.port ? ["-p", String(entry.port)] : []),
+              ...(entry.glintIdentityFile ? ["-o", "IdentitiesOnly=yes"] : []),
+              ...(identity ? ["-i", identity] : []),
+              entry.sshTarget, command,
+            ];
+            if (process.platform === "win32") return openWindowsTerminal("ssh.exe", args);
+            return openTerminalCommand(["ssh", ...args].map(quoteShell).join(" "));
+          }
+          if (process.platform === "win32") {
+            const quote = (value: string) => "'" + value.replaceAll("'", "''") + "'";
+            const nativeCommand = "Set-Location -ErrorAction Stop -LiteralPath " + quote(dest.cwd) + "; & " +
+              [dest.binary, ...argv].map(quote).join(" ");
+            return openWindowsPowerShell(nativeCommand);
+          }
           return await openTerminalCommand(command);
         } catch (err) {
           await rpc(host, "task.nativeReturn", { ...args, confirmedStopped:true }).catch(() => {});
@@ -801,10 +888,13 @@ else {
         const { hosts } = await rpc("local", "host.list", {});
         const h = hosts.find((v: any) => v.id === id && v.sshTarget);
         if (!h) throw Error("ERR_HOST_NOT_FOUND");
+        const identity = h.glintIdentityFile || h.identityFile;
+        const idOnly = h.glintIdentityFile ? ["-o", "IdentitiesOnly=yes"] : [];
         if (process.platform === "win32")
           return openWindowsTerminal("ssh.exe", [
             "-o", "StrictHostKeyChecking=ask", ...(h.port ? ["-p", String(h.port)] : []),
-            ...(h.identityFile ? ["-i", h.identityFile] : []), h.sshTarget,
+            ...idOnly,
+            ...(identity ? ["-i", identity] : []), h.sshTarget,
           ]);
         const args = [
           "ssh",
@@ -816,7 +906,8 @@ else {
           "-S",
           path.join(os.homedir(), ".ssh", "glint-%C"),
           ...(h.port ? ["-p", String(h.port)] : []),
-          ...(h.identityFile ? ["-i", h.identityFile] : []),
+          ...idOnly,
+          ...(identity ? ["-i", identity] : []),
           h.sshTarget,
         ];
         await mkdir(path.join(os.homedir(), ".ssh"), {
@@ -876,6 +967,16 @@ else {
       // AppKit can take time to register its menu bar item. Start loading the
       // Mac window first so the renderer can prepare the workspace concurrently.
       // Finish the first navigation before AppKit installs synchronous tray/menu items.
+      if (process.platform === "win32") {
+        const routes = new WindowsTaskToasts(data, openNotification);
+        await routes.restore();
+        windowsToasts = routes;
+        Notification.handleActivation(details => void routes.activate(details));
+        // Start the COM presenter for clicks on prior toasts even before our
+        // first new notification. Only the installed copy may own the link.
+        if (ownsNotificationShortcut(app.getPath("appData"), process.execPath, shell.readShortcutLink))
+          Notification.isSupported();
+      }
       if (process.platform === "darwin") await makeWindow();
       const imgPath = path.join(runtime(), process.platform === "win32" ? "icon.ico" : "tray.png");
       if (existsSync(imgPath)) {

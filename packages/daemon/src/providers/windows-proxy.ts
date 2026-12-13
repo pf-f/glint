@@ -81,11 +81,12 @@ export function readWindowsProxySettings() {
 }
 
 export async function windowsProxyForProvider(env: NodeJS.ProcessEnv) {
-  const explicit = [
-    env.HTTPS_PROXY ?? env.https_proxy,
-    env.HTTP_PROXY ?? env.http_proxy,
-    env.ALL_PROXY ?? env.all_proxy,
-  ].filter((v): v is string => !!v);
+  // A copied environment is case-sensitive in JS even on Windows. Reject
+  // conflicts before the native environment block collapses duplicate keys.
+  const explicit = Object.entries(env)
+    .filter(([key]) => /^(?:https?|all)_proxy$/i.test(key))
+    .map(([, value]) => value)
+    .filter((v): v is string => !!v);
   if (new Set(explicit).size > 1) throw unsupported();
   let raw = explicit[0] ?? await readWindowsProxySettings();
   if (raw === undefined) return undefined;

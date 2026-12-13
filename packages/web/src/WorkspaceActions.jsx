@@ -145,10 +145,16 @@ export function ReferenceTask({
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
   const pending = useRef(false);
-  const messages = detail.events.filter(
-    (e) =>
-      ["user.message", "agent.message"].includes(e.type) && e.payload?.text,
-  );
+  // A draft or the generated handoff envelope must not be offered as
+  // ordinary reference material. The Host independently verifies the selection.
+  const delivered = new Set(detail.events
+    .filter(e => e.type === "delivery.received")
+    .map(e => e.payload?.dispatchId));
+  const messages = detail.events.filter(({ type, payload: p }) =>
+    (type === "user.message" || type === "agent.message") && p?.text &&
+    !p.parallelGenerated && (!p.handoffId || p.silent) &&
+    (!p.dispatchId || type === "agent.message" || delivered.has(p.dispatchId)));
+
   async function preview() {
     if (pending.current) return;
     pending.current = true;

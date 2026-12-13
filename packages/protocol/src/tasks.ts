@@ -1,5 +1,7 @@
 export type ProviderId = "codex" | "antigravity" | "opencode";
 export type PermissionMode = "read_only" | "workspace_auto" | "full_access";
+/** A deliberate, single-turn selection. Never part of a reusable launch or branch. */
+export type TurnOptions = { modelId: string; serviceTier?: string; plan?: true };
 export type SegmentStatus =
   | "starting"
   | "working"
@@ -11,6 +13,9 @@ export type SegmentStatus =
   | "status_uncertain";
 export interface FrozenAttachment {
   name: string;
+  /** Host snapshots contain an opaque upload reference and no inline body. */
+  storage?: "host_file";
+  hostReference?: string;
   bytesBase64: string;
   mimeType?: string;
   path?: string;
@@ -37,6 +42,7 @@ export interface RunResult {
   status: "completed" | "interrupted" | "failed";
   text?: string;
   error?: string;
+  errorCode?: string;
 }
 export interface ProviderHooks {
   onStartupStage?(stage: string): void;
@@ -48,7 +54,9 @@ export interface ProviderHooks {
 export interface AgentHandle {
   vendorSessionId?: string | null;
   loadSession?: boolean;
-  send(prompt: string, attachments?: FrozenAttachment[]): Promise<RunResult>;
+  verifiedIdle?: boolean;
+  send(prompt: string, attachments?: FrozenAttachment[], options?: TurnOptions): Promise<RunResult>;
+  canSteer?(): boolean;
   steer?(
     prompt: string,
     attachments?: FrozenAttachment[],
@@ -94,6 +102,7 @@ export const TASK_METHODS = [
   "task.retryGrouping",
   "task.prepareReference",
   "task.open",
+  "task.researchCheck",
   "task.create",
   "task.sendPrompt",
   "task.stop",

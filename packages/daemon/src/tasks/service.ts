@@ -1,7 +1,11 @@
+import { researchTurn } from "./research.ts";
+import { researchCheck } from "./research-check.ts";
+import { relayFiles, restoreRelayFiles, checkFileBudget } from "./relay-files.ts";
 import { reviewEvidence, verifyWorkspaceFile } from "./review.ts";
 import { taskBranches, type BranchChoice } from "./branches.ts";
 import { taskReferences } from "./reference.ts";
 import { ulid } from "../../../core/src/ulid.ts";
+import { collectChatHistory, handoffHistory, originatingReference } from "./chat-history.ts";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -14,6 +18,7 @@ import {
   workspacePath,
 } from "../../../core/src/handoff.ts";
 import { TaskError } from "../../../protocol/src/tasks.ts";
+import { parseAttachmentReference } from "../../../protocol/src/attachment-upload.ts";
 import type {
   FrozenLaunch,
   TaskAdapter,
@@ -28,6 +33,7 @@ import { handoffObservation, permittedLegacyPaths } from "./file-handoff.ts";
 import { createWorktree, describeGitState, executionIdentity, listExisting, validateWorktree, validateBranchName } from "./worktrees.ts";
 import { nativeHandoffs, type InspectNative } from "./native-handoff.ts";
 import { workspacePathChecks } from "./workspace-paths.ts";
+import { checkedTurnOptions } from "../providers/codex-turn.ts";
 import { ensureScratchDirectory, scratchFolderName } from "./scratch.ts";
 import { segmentDurations, type TurnEvent, type ApprovalSpan } from "./turn-timing.ts";
 import { createParallelService, type ChildLaunch, type ParallelOptions } from "./parallel.ts";
@@ -46,9 +52,25 @@ export interface TaskServiceOptions {
   fileChanges?: (taskId: string) => Promise<Record<string, any>>;
   changedFiles?: (taskId: string, cwd: string) => Promise<string[]> | string[];
   resolveLaunch?: (params: Params) => Promise<FrozenLaunch> | FrozenLaunch;
+  resolveAttachments?: typeof readAttachments;
+  attachmentDataDir?: string;
 }
 const terminal = ["completed", "interrupted", "failed"];
 const now = () => new Date().toISOString();
+function isProcessId(pid: unknown): pid is number {
+  return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff;
+}
+function providerProcessExited(pid: number) {
+  try {
+    // The recorded PID identifies a detached POSIX group or the Windows
+    // wrapper that owns the sole kill-on-close Job handle.
+    process.kill(process.platform === "win32" ? pid : -pid, 0);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+    throw error;
+  }
+}
 function suggestedTitle(prompt: string) {
   const firstLine = prompt.trim().split(/[\r\n]/, 1)[0]
     .replace(/\b(?:[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}|[a-f\d]{12,}|[0-9A-HJKMNP-TV-Z]{26})\b/gi, "…")
@@ -89,11 +111,13 @@ export function createTaskService(options: TaskServiceOptions) {
     options.publish?.(event);
   });
   const { hostId, get, all, run, required, transaction, append } = store;
+  const attachmentsFor = options.resolveAttachments ?? readAttachments;
   const branches = taskBranches(store),
-    references = taskReferences(store);
+    references = taskReferences(store, attachmentsFor, cwd => handoffMaterials(cwd, cwd));
   const native = nativeHandoffs(store, options.inspectNativeSession);
   const review = reviewEvidence(store);
   const restoring = new Set<string>();
+  const restoreSignal = new AbortController();
   const runner = createRunner(
     store,
     options.adapter,
@@ -410,6 +434,20 @@ export function createTaskService(options: TaskServiceOptions) {
         }),
     );
   }
+  function eventView(e: Row) {
+    const payload = JSON.parse(e.payload);
+    // Older Hosts stored the answer on the event. Keep existing databases
+    // intact while withholding sensitive fields from timeline and replay.
+    if (e.type === "approval.resolved" && payload.answerText && payload.approvalId) {
+      const question = get("SELECT detail FROM approvals WHERE id=? AND kind='agent_question'", payload.approvalId);
+      const detail = question && JSON.parse(question.detail);
+      if (detail?.isSecret || detail?.is_secret) {
+        delete payload.answerText;
+        payload.privateAnswer = true;
+      }
+    }
+    return { ...e, hostId, payload };
+  }
   function page(taskId: string | undefined, p: Params) {
     const after = number(p.afterSeq, 0),
       limit = Math.max(1, Math.min(1000, number(p.limit, 500)));
@@ -437,7 +475,7 @@ export function createTaskService(options: TaskServiceOptions) {
       const events: Row[] = descending
         .slice(0, limit)
         .reverse()
-        .map((e) => ({ ...e, hostId, payload: JSON.parse(e.payload) }));
+        .map(eventView);
       return {
         events,
         hasMore: false,
@@ -460,7 +498,7 @@ export function createTaskService(options: TaskServiceOptions) {
     );
     const events: Row[] = rows
       .slice(0, limit)
-      .map((e) => ({ ...e, hostId, payload: JSON.parse(e.payload) }));
+      .map(eventView);
     return {
       events,
       hasMore: rows.length > limit,
@@ -596,6 +634,100 @@ export function createTaskService(options: TaskServiceOptions) {
       (project !== task.cwd && projectHasLocks(project)) || config.parallelIsolation ||
       config.protectedPaths?.length || (segment.providerId === "opencode" && config.openCodeHistory !== "personal"));
   }
+  async function restoreBranch(p: Params, startupProbe?: { verifyIdleOnResume: boolean }) {
+    const { task, segment } = checked(p.taskId, text(p.expectedSegmentId, "请选择要接回的工作段。"));
+    assertTaskExecutionPolicy(task.id);
+    writable(task);
+    if (p.confirmedStopped !== true || !segment.branchId || runner.busySegment(segment.id) || restoring.has(segment.id))
+      throw new TaskError("ERR_STATUS_UNCERTAIN", "请先核实原回合及其写入进程已经停止。");
+    const branch = required("branches", segment.branchId);
+    if (!["status_uncertain", "interrupted"].includes(segment.status) || branch.health !== "uncertain" || !branch.vendorSessionId)
+      throw new TaskError("ERR_BRANCH_UNAVAILABLE", "原会话身份不可验证。可用已有材料新开分支。");
+    const config = JSON.parse(segment.config);
+    if (config.nativeStorageRoute === "legacy_codex") throw new TaskError("ERR_BRANCH_UNAVAILABLE", "旧配置的身份需要从已核对材料重新接力。");
+    const proc = get("SELECT payload FROM events WHERE segmentId=? AND type='provider.session' ORDER BY seq DESC LIMIT 1", segment.id);
+    const pid = proc && JSON.parse(proc.payload).processId;
+    if (isProcessId(pid) ? !providerProcessExited(pid) : startupProbe) busy();
+    restoring.add(segment.id);
+    try {
+      checkConfig(task.cwd, config);
+      const handle = await options.adapter.open({
+        ...config, cwd: task.cwd, frozenLaunch: config, taskId: task.id, segmentId: segment.id,
+        branchId: branch.id, storageScopeId: branch.storageScopeId, vendorSessionId: branch.vendorSessionId,
+        ...(startupProbe ? { noProbe: true } : {}),
+      }, { signal: restoreSignal.signal, onEvent: () => {}, onApproval: async () => "deny", onQuestion: async () => ({}) });
+      const matched = handle.loadSession === true && handle.vendorSessionId === branch.vendorSessionId &&
+        (!startupProbe?.verifyIdleOnResume || handle.verifiedIdle === true);
+      await handle.close();
+      if (restoreSignal.signal.aborted) throw new TaskError("ERR_HOST_STOPPING", "此主机正在停止。");
+      if (!matched) throw new TaskError("ERR_BRANCH_UNAVAILABLE", "助理未确认相同会话。请用已有材料新开。");
+      return transaction(() => {
+        const current = checked(task.id, segment.id);
+        assertTaskExecutionPolicy(task.id);
+        writable(current.task);
+        checkConfig(task.cwd, config);
+        if (current.task.contentSeq !== task.contentSeq || required("branches", branch.id).revision !== branch.revision) busy();
+        run("UPDATE branches SET health='healthy',revision=revision+1 WHERE id=?", branch.id);
+        run("UPDATE segments SET status='interrupted',endedAt=COALESCE(endedAt,?) WHERE id=?", now(), segment.id);
+        append(task.id, segment.id, "branch.restored", {
+          branchId: branch.id, priorDelivery: "unchanged", nativeSessionVerified: true,
+          ...(startupProbe ? { startupProbe: true } : {}),
+        });
+        return remember("task.restoreBranch", p, { branchId: branch.id, restored: true, task: summary(required("tasks", task.id)) });
+      });
+    } finally { restoring.delete(segment.id); }
+  }
+  async function recoverInterruptedBranches(): Promise<number> {
+    const inspect = options.inspectNativeSession;
+    if (!inspect || replayTaskId || restoreSignal.signal.aborted) return 0;
+    const candidates = all(`SELECT s.taskId,s.id FROM segments s JOIN tasks t ON t.activeSegmentId=s.id
+      JOIN branches b ON b.id=s.branchId
+      WHERE s.active=1 AND s.status='status_uncertain' AND t.archived=0 AND b.health='uncertain'
+        AND s.vendorSessionId IS NOT NULL AND s.vendorSessionId=b.vendorSessionId
+        AND EXISTS(SELECT 1 FROM events e WHERE e.segmentId=s.id AND e.taskId=s.taskId
+          AND e.type='segment.recovered_after_restart' AND json_extract(e.payload,'$.vendorSessionId')=s.vendorSessionId)
+      ORDER BY t.lastEventSeq DESC LIMIT 8`);
+    async function probe(candidate: Row) {
+      if (restoreSignal.signal.aborted || !inspect) return 0;
+      try {
+        const { task, segment } = checked(candidate.taskId, candidate.id);
+        const config = JSON.parse(segment.config);
+        if (segment.status !== "status_uncertain" || nativeRestricted(task, segment) ||
+            config.nativeStorageRoute === "legacy_codex" || restoring.has(segment.id)) return 0;
+        assertTaskExecutionPolicy(task.id);
+        writable(task);
+        checkConfig(task.cwd, config);
+        const branch = required("branches", segment.branchId);
+        const lastUncertain = get(`SELECT seq,json_extract(payload,'$.reason') AS reason FROM events
+          WHERE taskId=? AND segmentId=? AND type='segment.status_uncertain' ORDER BY seq DESC LIMIT 1`, task.id, segment.id);
+        if (!lastUncertain || !["host_restart", "shutdown_without_terminal_receipt"].includes(lastUncertain.reason)) return 0;
+        const recorded = get(`SELECT json_extract(payload,'$.processId') AS pid,
+            json_extract(payload,'$.vendorSessionId') AS sessionId FROM events
+          WHERE taskId=? AND segmentId=? AND type='provider.session' AND seq<? ORDER BY seq DESC LIMIT 1`,
+          task.id, segment.id, lastUncertain.seq);
+        if (!isProcessId(recorded?.pid) || recorded?.sessionId !== segment.vendorSessionId || !providerProcessExited(recorded.pid)) return 0;
+        const view = await inspect(segment.providerId, segment.vendorSessionId, task.cwd);
+        if (restoreSignal.signal.aborted || (!view.verifiedIdle && !view.requiresIdleConfirmation) || view.gap || !view.cursor ||
+            (config.binaryPath && config.binaryPath !== view.binary)) return 0;
+        const current = checked(task.id, segment.id);
+        if (current.segment.status !== "status_uncertain" || current.task.contentSeq !== task.contentSeq ||
+            required("branches", branch.id).revision !== branch.revision) return 0;
+        await restoreBranch({ taskId: task.id, expectedSegmentId: segment.id, confirmedStopped: true }, {
+          verifyIdleOnResume: segment.providerId === "codex" || !view.verifiedIdle,
+        });
+        return 1;
+      } catch {
+        // A failed proof leaves the task available for explicit recovery.
+        return 0;
+      }
+    }
+    let recovered = 0;
+    for (let index = 0; index < candidates.length && !restoreSignal.signal.aborted; index += 2) {
+      const results = await Promise.all(candidates.slice(index, index + 2).map(probe));
+      recovered += results.filter(Boolean).length;
+    }
+    return recovered;
+  }
   function newSegment(
     taskId: string,
     launch: FrozenLaunch,
@@ -673,13 +805,16 @@ export function createTaskService(options: TaskServiceOptions) {
     );
     append(taskId, segmentId, "user.message", {
       text: envelope.displayText ?? envelope.compiledPrompt,
+      ...(envelope.research ? { research: envelope.research } : {}),
       ...(envelope.parallelGenerated ? {parallelGenerated:true} : {}),
       behavior: envelope.behavior || "direct",
+      ...(envelope.turnOptions ? { turnOptions: envelope.turnOptions } : {}),
       attachments: envelope.attachments.map(
-        ({ name, path, sha256 }: Params) => ({ name, path, sha256 }),
+        ({ name, path, size, sha256 }: Params) => ({ name, path, size, sha256 }),
       ),
       dispatchId: id,
       handoffId,
+      ...(envelope.silent ? { silent: true } : {}),
       ...(envelope.sourceReference
         ? { sourceReference: envelope.sourceReference }
         : {}),
@@ -789,17 +924,18 @@ export function createTaskService(options: TaskServiceOptions) {
       parallel?.checkAdmission();
     }
     const prompt = text(p.initialPrompt, "请输入第一条任务消息。"),
-      attachments = child ? child.attachments : readAttachments(cwd, p.attachments);
+      attachments = child ? child.attachments : attachmentsFor(cwd, p.attachments);
     const ref = references.load(p, cwd, scratch);
-    const files = ref ? [...ref.attachments, ...attachments] : attachments;
-    if (
-      files.length > 32 ||
-      files.reduce((n, f) => n + f.size, 0) > 16 * 1024 * 1024
-    )
-      throw new TaskError(
-        "ERR_ATTACHMENTS",
-        "引用附件与新增附件合计最多 32 个、16 MiB。",
-      );
+    const linkedWorkspaceId = ref?.projectWorkspaceId ??
+      (p.workspaceSourceTaskId && !scratch ? references.projectForWorktree(p.workspaceSourceTaskId, cwd) : undefined);
+    if (linkedWorkspaceId) {
+      const project = get("SELECT cwd,archived FROM workspaces WHERE id=?", linkedWorkspaceId);
+      if (!project || project.archived || projectHasLocks(project.cwd) || projectHasLocks(cwd))
+        throw new TaskError("ERR_WORKTREE_PROTECTED", "来源项目的保护配置已改变。");
+    }
+    const files = restoreRelayFiles(store, options.attachmentDataDir ?? options.dataDir, ref?.throughHistory ? ref.sourceTaskId : undefined,
+      ref?.sourceSeq, p.relayFiles, ref ? [...ref.attachments, ...attachments] : attachments);
+    checkFileBudget(files);
     let dispatch = "";
     const result = transaction(() => {
       const old = prior(method, p);
@@ -826,7 +962,7 @@ export function createTaskService(options: TaskServiceOptions) {
         prompt,
         timestamp,
         timestamp,
-        wsId(cwd),
+        linkedWorkspaceId ?? wsId(cwd),
       );
       append(id, null, "task.created", {
         title,
@@ -838,15 +974,18 @@ export function createTaskService(options: TaskServiceOptions) {
         cwd,
         launch,
         firstTurn: true,
-        compiledPrompt: withInstructions(
+        ...checkedTurnOptions(p.turnOptions, launch),
+        ...researchTurn(store, p.research, withInstructions(
           ref
-            ? "以下是用户明确选择的历史材料。\n\n" +
+            ? ref.throughHistory
+              ? ref.compiledPrompt + "\n\n" + prompt
+              : "以下是用户明确选择的历史材料。\n\n" +
                 ref.compiledPrompt +
                 "\n\n当前任务\n" +
                 prompt
             : prompt,
           launch,
-        ),
+        )),
         ...(ref
           ? {
               sourceReference: {
@@ -937,7 +1076,7 @@ export function createTaskService(options: TaskServiceOptions) {
       });
       await mkdir(dirname(preview.targetCwd),{recursive:true,mode:0o700});
       const result=await createWorktree(task.cwd,preview.targetCwd,{branch:preview.branch,base:preview.head,expectedDigest:preview.sourceDigest,carryChanges:preview.carryPaths});
-      const receipt={previewId:preview.id,worktree:{cwd:result.cwd,branch:result.branch,head:result.head,dirty:result.dirty,changedPaths:result.changedPaths}};
+      const receipt={previewId:preview.id,worktree:{cwd:result.cwd,identity:executionIdentity(result.cwd),branch:result.branch,head:result.head,dirty:result.dirty,changedPaths:result.changedPaths}};
       return transaction(()=>{
         append(task.id,preview.segmentId,"workspace.worktree_created",receipt,false,false);
         return remember("workspace.confirmWorktree",p,receipt);
@@ -958,6 +1097,144 @@ export function createTaskService(options: TaskServiceOptions) {
     return {sourceCwd:task.cwd, targetCwd:destination.cwd, sourceHead:source.head, targetHead:destination.head,
       sourceBranch:source.branch, targetBranch:destination.branch, sourceDigest:source.digest,targetDigest:destination.digest,
       sourceIdentity:executionIdentity(task.cwd), targetIdentity:executionIdentity(destination.cwd)};
+  }
+  function appendHandoffCommit(taskId: string, segmentId: string, source: Row, h: Row, env: Params) {
+    const from = JSON.parse(source.config);
+    append(taskId, segmentId, "handoff.committed", {
+      handoffId: h.id,
+      digest: h.digest,
+      summaryMarkdown: env.silent ? env.historySummary : env.compiledPrompt,
+      fromProvider: source.providerId,
+      fromModelId: from.modelId,
+      fromReasoningEffort: from.reasoningEffort ?? null,
+      toProvider: env.launch.providerId,
+      toModelId: env.launch.modelId,
+      toReasoningEffort: env.launch.reasoningEffort ?? null,
+      sourceSeq: h.sourceSeq,
+      ...(env.worktree ? { worktree: env.worktree } : {}),
+      ...(env.silent ? { silent: true } : {}),
+      branchId: env.branch?.id,
+      branchMode: env.branch?.mode ?? "new",
+    });
+  }
+  function promptTarget(p: Params, current: FrozenLaunch) {
+    if (p.target === undefined) return;
+    const target = p.target;
+    if (!target || !["codex", "antigravity", "opencode"].includes(target.providerId))
+      throw new TaskError("ERR_INVALID", "请选择可用助理。");
+    if (target.modelId !== undefined) text(target.modelId, "请选择可用模型。");
+    if (target.reasoningEffort !== undefined && typeof target.reasoningEffort !== "string")
+      throw new TaskError("ERR_INVALID", "推理强度必须是已选档位或默认档位。");
+    if (target.permissionMode !== undefined && !["workspace_auto", "read_only", "full_access"].includes(target.permissionMode))
+      throw new TaskError("ERR_INVALID", "权限档位无效。");
+    const modelId = target.modelId ?? (target.providerId === current.providerId ? current.modelId : undefined);
+    const sameModel = target.providerId === current.providerId && modelId === current.modelId;
+    const reasoningEffort = target.reasoningEffort === undefined
+      ? (sameModel ? current.reasoningEffort : undefined)
+      : target.reasoningEffort || undefined;
+    const permissionMode = target.permissionMode ?? current.permissionMode;
+    if (sameModel && reasoningEffort === (current.reasoningEffort || undefined) && permissionMode === current.permissionMode)
+      return;
+    return { providerId: target.providerId, modelId, reasoningEffort, permissionMode };
+  }
+  function handoffMaterials(sourceCwd: string, targetCwd: string, targetLocks: string[] = []) {
+    const sourceAllowed = materialScope(sourceCwd, protection(sourceCwd));
+    const allowed = materialScope(targetCwd, targetLocks);
+    function materialPath(input: unknown) {
+      const path = text(input, "缺少材料路径。");
+      const lexical = relative(sourceCwd, resolve(sourceCwd, path)).split(sep).join("/");
+      if (!sourceAllowed(lexical)) throw new TaskError("ERR_HANDOFF_MATERIAL", "该路径已排除，无法加入交接。");
+      const actual = relative(sourceCwd, workspacePath(sourceCwd, path)).split(sep).join("/");
+      if (!sourceAllowed(actual) || !allowed(actual)) throw new TaskError("ERR_HANDOFF_MATERIAL", "该路径已排除，无法加入交接。");
+      const stamp = statSync(resolve(sourceCwd, actual));
+      if (stamp.isFile() && stamp.nlink !== 1) throw new TaskError("ERR_HANDOFF_MATERIAL", "该文件存在其他链接，无法核实材料范围。");
+      return actual;
+    }
+    function read(input: unknown) {
+      if (Array.isArray(input)) {
+        for (const entry of input) {
+          const path = typeof entry === "string" ? entry : entry?.path;
+          if (typeof path !== "string" || !parseAttachmentReference(path)) materialPath(path);
+        }
+      }
+      return attachmentsFor(sourceCwd, input);
+    }
+    return { sourceAllowed, allowed, materialPath, read };
+  }
+  async function switchPrompt(method: string, p: Params, task: Row, segment: Row, current: FrozenLaunch, target: NonNullable<ReturnType<typeof promptTarget>>) {
+    if (!terminal.includes(segment.status) || pending(task.id).length) busy();
+    const prompt = text(p.prompt, "请输入消息。");
+    const selection = {
+      cwd: task.cwd,
+      profileId: current.profileId,
+      envKey: current.envKey,
+      protectedPaths: protection(task.cwd),
+      ...target,
+    };
+    const attachments = restoreRelayFiles(store, options.attachmentDataDir ?? options.dataDir, task.id, task.lastEventSeq, p.relayFiles,
+      handoffMaterials(task.cwd, task.cwd, selection.protectedPaths).read(p.attachments));
+    if (memberStrategy(task.id)?.strategy === "durableCopy" && !["workspace_auto", "read_only"].includes(selection.permissionMode))
+      throw new TaskError("ERR_PERMISSION_UNSUPPORTED", "持续副本可在既定保护范围内只读或修改。");
+    const context = typeof current.parallelSourceRoot === "string" ? {
+      projectRoot: current.parallelSourceRoot,
+      protectedPaths: selection.protectedPaths,
+      parallelIsolation: current.collaborationProtection !== "trusted",
+    } : undefined;
+    let legacy = branches.legacyCandidate(task.id, selection);
+    let launch = await resolveConfig(selection, true, legacy, context);
+    if (legacy && branches.choose(task.id, launch, "auto", undefined, true).mode !== "resume") {
+      legacy = undefined;
+      launch = await resolveConfig(selection, true, undefined, context);
+    }
+    if (p.target.reasoningEffort === undefined && !selection.reasoningEffort) {
+      const effort = branches.priorEffort(task.id, launch, "auto");
+      if (effort) launch = await resolveConfig({ ...selection, reasoningEffort: effort }, true, legacy, context);
+    }
+    let dispatch = "";
+    const result = transaction(() => {
+      const previous = prior(method, p);
+      if (previous) return previous;
+      const { task: latest, segment: source } = checked(task.id, segment.id);
+      assertTaskExecutionPolicy(task.id);
+      writable(latest);
+      parallel?.checkAdmission();
+      if (!terminal.includes(source.status) || pending(task.id).length) busy();
+      if (latest.contentSeq !== task.contentSeq)
+        throw new TaskError("ERR_HANDOFF_STALE", "会话已有新内容，请核对后重新选择助理。");
+      checkConfig(latest.cwd, launch);
+      const branch = branches.choose(task.id, launch, "auto", undefined, true);
+      if (legacy && (branch.mode !== "resume" || !branches.legacyCandidate(task.id, launch, "resume", branch.id)))
+        throw new TaskError("ERR_HANDOFF_STALE", "助理历史会话身份已变化，请重试。");
+      const sourceSeq = latest.contentSeq;
+      const historySummary = collectChatHistory(store, task.id, sourceSeq, { afterSeq: branch.lastSeenSeq });
+      const env = {
+        hostId,
+        cwd: latest.cwd,
+        launch,
+        silent: true,
+        historySummary,
+        ...checkedTurnOptions(p.turnOptions, launch),
+        ...researchTurn(store, p.research, withInstructions([historySummary, prompt].filter(Boolean).join("\n\n"), launch), task.id),
+        displayText: prompt,
+        nextStepPrompt: prompt,
+        attachments,
+        branch,
+        sourceSegmentId: source.id,
+        sourceSeq,
+      };
+      const json = stable(env), hash = digest(json), handoffId = ulid(), stamp = now();
+      run("UPDATE segments SET active=0 WHERE id=?", source.id);
+      const segmentId = newSegment(task.id, launch, branch);
+      run(
+        "INSERT INTO handoffs(id,taskId,fromSegmentId,toSegmentId,state,envelope,digest,sourceSeq,createdAt,decidedAt) VALUES(?,?,?,?,'committed',?,?,?,?,?)",
+        handoffId, task.id, source.id, segmentId, json, hash, sourceSeq, stamp, stamp,
+      );
+      appendHandoffCommit(task.id, segmentId, source, { id: handoffId, digest: hash, sourceSeq }, env);
+      dispatch = intent(task.id, segmentId, env, handoffId);
+      return remember(method, p, { accepted: true, modeApplied: "direct", dispatchId: dispatch, segmentId, handoffId });
+    });
+    if (dispatch) runner.start(dispatch, segment.id);
+    return result;
   }
   async function prepare(
     p: Params,
@@ -1021,42 +1298,15 @@ export function createTaskService(options: TaskServiceOptions) {
       launch = await resolveConfig(target, true, undefined, context);
       branch = branches.choose(task.id, launch, p.branchMode, p.branchId);
     }
-    const sourceAllowed = materialScope(task.cwd, protection(task.cwd));
-    const allowed = materialScope(requested, launch.protectedPaths);
-    function materialPath(input: unknown) {
-      const path = text(input, "缺少材料路径。");
-      const lexical = relative(task.cwd, resolve(task.cwd,path)).split(sep).join("/");
-      if (!sourceAllowed(lexical)) throw new TaskError("ERR_HANDOFF_MATERIAL","该路径已排除，无法加入交接。");
-      const actual = relative(task.cwd, workspacePath(task.cwd,path)).split(sep).join("/");
-      if (!sourceAllowed(actual) || !allowed(actual)) throw new TaskError("ERR_HANDOFF_MATERIAL","该路径已排除，无法加入交接。");
-      const stamp = statSync(resolve(task.cwd,actual));
-      if (stamp.isFile() && stamp.nlink !== 1) throw new TaskError("ERR_HANDOFF_MATERIAL","该文件存在其他链接，无法核实材料范围。");
-      return actual;
-    }
-    if (Array.isArray(p.attachments))
-      for (const entry of p.attachments) materialPath(typeof entry === "string" ? entry : entry?.path);
-    const attachments = readAttachments(task.cwd, p.attachments);
+    const { sourceAllowed, allowed, materialPath, read } = handoffMaterials(task.cwd, requested, launch.protectedPaths);
+    const attachments = read(p.attachments);
     if (
       p.references !== undefined &&
       (!Array.isArray(p.references) || p.references.length > 100)
     )
       throw new TaskError("ERR_INVALID", "文件引用必须是路径列表。");
     const references: string[] = (p.references || []).map(materialPath);
-    const messages = all(
-      `SELECT e.type,e.payload,
-        CASE WHEN e.type='handoff.committed' THEN CASE WHEN json_extract(h.envelope,'$.promptEdited') THEN NULL ELSE json_extract(h.envelope,'$.nextStepPrompt') END END AS relayNote
-        FROM events e LEFT JOIN handoffs h ON e.type='handoff.committed' AND h.id=json_extract(e.payload,'$.handoffId')
-        WHERE e.taskId=? AND e.seq<=? AND e.seq>? AND e.type IN ('user.message','agent.message','task.output_verified','parallel.adopted','segment.completed','approval.resolved','segment.failed','delivery.uncertain','tool.finished','handoff.committed') ORDER BY e.seq`,
-      task.id,
-      baseSeq,
-      branch.lastSeenSeq,
-    ).map((e) => ({
-      type: String(e.type),
-      payload:
-        e.type === "handoff.committed"
-          ? { relayNote: e.relayNote }
-          : JSON.parse(e.payload),
-    }));
+    const { messages, notice } = handoffHistory(store, task.id, baseSeq, branch.lastSeenSeq);
     const changed = requested === task.cwd && options.changedFiles
       ? await options.changedFiles(task.id, task.cwd)
       : [];
@@ -1087,11 +1337,12 @@ export function createTaskService(options: TaskServiceOptions) {
       } catch { /* Deletions remain in the observation summary. */ }
     }
     const material = compileHandoff({
-      goal: task.goal,
+      // tasks.goal is the original draft and may never have reached a provider.
+      goal: branch.mode === "resume" ? "" : messages.find(m => m.type === "user.message")?.payload.text ?? "",
       delta: branch.mode === "resume",
       messages: messages.filter(m => m.type !== "task.output_verified" ||
         (typeof m.payload.path === "string" && sourceAllowed(m.payload.path.split(sep).join("/")))),
-      observationText: fileObservation?.text,
+      observationText: [notice, fileObservation?.text].filter(Boolean).join("\n"),
       extra: String(p.userExtraNote || ""),
       launch,
       hostId,
@@ -1240,7 +1491,7 @@ export function createTaskService(options: TaskServiceOptions) {
         const {task,segment}=checked(before.taskId);
         stale ||= stable(await handoffWorktrees(task,segment,env.cwd))!==stable(env.worktree);
       }
-      const files = readAttachments(env.sourceCwd ?? env.cwd, env.attachments);
+      const files = attachmentsFor(env.sourceCwd ?? env.cwd, env.attachments);
       stale ||= files.some((f, i) => f.sha256 !== env.attachments[i].sha256);
     } catch {
       stale = true;
@@ -1290,21 +1541,7 @@ export function createTaskService(options: TaskServiceOptions) {
         now(),
         h.id,
       );
-      append(h.taskId, segmentId, "handoff.committed", {
-        handoffId: h.id,
-        digest: h.digest,
-        summaryMarkdown: env.compiledPrompt,
-        fromProvider: segment.providerId,
-        fromModelId: JSON.parse(segment.config).modelId,
-        fromReasoningEffort: JSON.parse(segment.config).reasoningEffort ?? null,
-        toProvider: env.launch.providerId,
-        toModelId: env.launch.modelId,
-        toReasoningEffort: env.launch.reasoningEffort ?? null,
-        sourceSeq: h.sourceSeq,
-        ...(env.worktree ? {worktree:env.worktree} : {}),
-        branchId: env.branch?.id,
-        branchMode: env.branch?.mode ?? "new",
-      });
+      appendHandoffCommit(h.taskId, segmentId, segment, h, env);
       dispatch = intent(h.taskId, segmentId, env, h.id);
       return remember(method, p, confirmed(required("handoffs", h.id)));
     });
@@ -1324,6 +1561,7 @@ export function createTaskService(options: TaskServiceOptions) {
       ![
         "workspace.list",
         "task.list",
+        "task.branches",
         "task.open",
         "task.groupingStatus",
         "task.markSeen",
@@ -1483,41 +1721,7 @@ export function createTaskService(options: TaskServiceOptions) {
           return remember(method,p,{file});
         });
       }
-      case "task.restoreBranch": {
-        const {task,segment}=checked(p.taskId,text(p.expectedSegmentId,"请选择要接回的工作段。"));
-        assertTaskExecutionPolicy(task.id);
-        writable(task);
-        if (!p.confirmedStopped || !segment.branchId || runner.busySegment(segment.id) || restoring.has(segment.id))
-          throw new TaskError("ERR_STATUS_UNCERTAIN","请先核实原回合及其写入进程已经停止。");
-        const branch=required("branches",segment.branchId);
-        if (!["status_uncertain","interrupted"].includes(segment.status) || branch.health!=="uncertain" || !branch.vendorSessionId)
-          throw new TaskError("ERR_BRANCH_UNAVAILABLE","原会话身份不可验证。可用已有材料新开分支。");
-        const config=JSON.parse(segment.config);
-        if(config.nativeStorageRoute==="legacy_codex") throw new TaskError("ERR_BRANCH_UNAVAILABLE","旧配置的身份需要从已核对材料重新接力。");
-        const proc=get("SELECT payload FROM events WHERE segmentId=? AND type='provider.session' ORDER BY seq DESC LIMIT 1",segment.id);
-        const pid=proc && JSON.parse(proc.payload).processId;
-        if (Number.isSafeInteger(pid) && pid>1) {
-          try {process.kill(process.platform==="win32" ? pid : -pid,0); busy();}
-          catch(e:any) {if(e.code!=="ESRCH") throw e;}
-        }
-        restoring.add(segment.id);
-        try {
-          checkConfig(task.cwd,config);
-          const handle=await options.adapter.open({...config,cwd:task.cwd,frozenLaunch:config,taskId:task.id,segmentId:segment.id,branchId:branch.id,storageScopeId:branch.storageScopeId,vendorSessionId:branch.vendorSessionId},
-            {signal:new AbortController().signal,onEvent:()=>{},onApproval:async()=>"deny",onQuestion:async()=>({})});
-          let matched=false;
-          try {matched=handle.loadSession===true && handle.vendorSessionId===branch.vendorSessionId;} finally {await handle.close();}
-          if(!matched) throw new TaskError("ERR_BRANCH_UNAVAILABLE","助理未确认相同会话。请用已有材料新开。");
-          return transaction(()=>{
-            const current=checked(task.id,segment.id);
-            if (current.task.contentSeq!==task.contentSeq || required("branches",branch.id).revision!==branch.revision) busy();
-            run("UPDATE branches SET health='healthy',revision=revision+1 WHERE id=?",branch.id);
-            run("UPDATE segments SET status='interrupted',endedAt=COALESCE(endedAt,?) WHERE id=?",now(),segment.id);
-            append(task.id,segment.id,"branch.restored",{branchId:branch.id,priorDelivery:"unchanged",nativeSessionVerified:true});
-            return remember(method,p,{branchId:branch.id,restored:true,task:summary(required("tasks",task.id))});
-          });
-        } finally {restoring.delete(segment.id);}
-      }
+      case "task.restoreBranch": return restoreBranch(p);
       case "task.branches":
         return branches.list(p.taskId, p.providerId, p.modelId);
       case "task.groupingStatus":
@@ -1526,8 +1730,23 @@ export function createTaskService(options: TaskServiceOptions) {
         if (method === "task.retryGrouping") return options.adapter.retryGrouping?.(task.id) ?? {failed: false};
         return options.adapter.groupingStatus?.(task.id) ?? {failed: false};
       }
-      case "task.prepareReference":
-        return transaction(() => remember(method, p, references.prepare(p)));
+      case "task.prepareReference": {
+        const live = p.throughHistory && p.includeLive
+          ? checked(p.sourceTaskId, text(p.expectedSegmentId, "请选择当前工作段。"))
+          : undefined;
+        // The terminal event commits before the runner releases its draft.
+        // During that interval the persisted message is already authoritative.
+        const dispatchId = live && !terminal.includes(live.segment.status)
+          ? runner.activeDispatch(live.segment.id) : undefined;
+        const visible = dispatchId && live && get(
+          `SELECT 1 FROM events WHERE taskId=? AND segmentId=? AND type='delivery.dispatching'
+            AND json_extract(payload,'$.dispatchId')=? AND seq<=?`,
+          live.task.id, live.segment.id, dispatchId, p.sourceSeq ?? live.task.lastEventSeq,
+        );
+        return transaction(() => remember(method, p, references.prepare(
+          p, visible && live ? { liveText: runner.draft(live.segment.id), liveDispatchId: dispatchId } : undefined,
+        )));
+      }
       case "task.nativeLocation": {
         const {task, segment} = checked(p.taskId, text(p.expectedSegmentId, "请选择当前工作段。"));
         if (nativeRestricted(task, segment)) return {kind:"protected"};
@@ -1561,6 +1780,8 @@ export function createTaskService(options: TaskServiceOptions) {
         const {task, segment} = checked(p.taskId, text(p.expectedSegmentId,"请选择当前工作段。"));
         return native.resume(task,segment,p.confirmedStopped === true);
       }
+      case "task.researchCheck":
+        return researchCheck(store, options.attachmentDataDir ?? options.dataDir, p);
       case "task.open": {
         const t = required("tasks", p.taskId);
         const durations = segmentDurations(
@@ -1571,6 +1792,7 @@ export function createTaskService(options: TaskServiceOptions) {
         );
         return {
           task: summary(t),
+          relayFiles: relayFiles(store, t.id, t.lastEventSeq),
           externalNative: !!native.current(t.id),
           groupingStatus: options.adapter.groupingStatus?.(t.id) ?? {failed: false},
           segments: all(
@@ -1583,6 +1805,7 @@ export function createTaskService(options: TaskServiceOptions) {
             "SELECT id,state,digest,toSegmentId,fromSegmentId,createdAt FROM handoffs WHERE taskId=? ORDER BY createdAt",
             t.id,
           ),
+          liveDispatchId: runner.activeDispatch(t.activeSegmentId) ?? null,
           liveDraftText: runner.draft(t.activeSegmentId),
           liveDraftThinking: runner.thinking(t.activeSegmentId),
           ...page(t.id, p),
@@ -1612,6 +1835,10 @@ export function createTaskService(options: TaskServiceOptions) {
         const { task, segment } = checked(p.taskId, p.expectedSegmentId);
         writable(task);
         if (["stopping", "status_uncertain"].includes(segment.status)) busy();
+        const launch: FrozenLaunch = JSON.parse(segment.config);
+        const target = promptTarget(p, launch);
+        if (target) return switchPrompt(method, p, task, segment, launch, target);
+        if (p.relayFiles?.length) throw new TaskError("ERR_RELAY_FILE_STALE", "请重新选择目标助理。");
         const branch = segment.branchId
           ? required("branches", segment.branchId)
           : undefined;
@@ -1637,6 +1864,7 @@ export function createTaskService(options: TaskServiceOptions) {
           steer = active && p.activeBehavior === "steer",
           interrupt = active && p.activeBehavior === "interrupt",
           queue = active && !steer;
+        if (steer && p.research !== undefined) throw new TaskError("ERR_ACTIVE_BEHAVIOR", "分析请求需要单独排队。");
         if (steer && !runner.canSteer(segment.id))
           throw new TaskError(
             "ERR_STEER_UNSUPPORTED",
@@ -1652,7 +1880,6 @@ export function createTaskService(options: TaskServiceOptions) {
             "ERR_ACTIVE_BEHAVIOR",
             "请先停止当前回合再发送。",
           );
-        const launch = JSON.parse(segment.config);
         if (launch.envKey === "") delete launch.envKey;
         checkConfig(task.cwd, launch);
         if (
@@ -1663,8 +1890,25 @@ export function createTaskService(options: TaskServiceOptions) {
             "ERR_HANDOFF_STALE",
             "更改模型或权限需要新工作段。",
           );
-        const prompt = text(p.prompt, "请输入消息。"),
-          attachments = readAttachments(task.cwd, p.attachments);
+        const prompt = text(p.prompt, "请输入消息。");
+        const retry = !active && get(`SELECT h.id,json_extract(h.envelope,'$.historySummary') AS summary
+          FROM handoffs h WHERE h.toSegmentId=? AND h.state='rejected' AND json_extract(h.envelope,'$.silent')
+          AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.segmentId=h.toSegmentId AND d.state='delivered')`, segment.id);
+        const retryFirst = !active && segment.segmentIndex === 1 && !get(
+          "SELECT 1 FROM deliveries WHERE segmentId=? AND state<>'rejected' LIMIT 1", segment.id,
+        );
+        const source = retryFirst && originatingReference(store, task.id, task.contentSeq);
+        const reference = source ? references.load({
+          referenceId: source.id, referenceDigest: source.digest,
+        }, task.cwd, !!get("SELECT isScratch FROM workspaces WHERE id=?", task.workspaceId)?.isScratch) : undefined;
+        // The caller can edit or remove recovered attachments. Only restore
+        // frozen conversation text and explicitly selected path references.
+        const history = reference?.throughHistory ? reference.compiledPrompt
+          : reference?.selectedText ? "以下是用户明确选择的历史材料。\n\n" + reference.selectedText + "\n\n当前任务"
+          : retry && retry.summary;
+        const attachments = retry
+          ? handoffMaterials(task.cwd, task.cwd, launch.protectedPaths).read(p.attachments)
+          : attachmentsFor(task.cwd, p.attachments);
         let dispatch = "";
         const result = transaction(() => {
           assertTaskExecutionPolicy(task.id);
@@ -1676,7 +1920,12 @@ export function createTaskService(options: TaskServiceOptions) {
           dispatch = intent(task.id, segment.id, {
             cwd: task.cwd,
             launch,
-            compiledPrompt: prompt,
+            ...checkedTurnOptions(p.turnOptions, launch, steer),
+            ...researchTurn(store, p.research, retry || retryFirst
+              ? withInstructions([history, prompt].filter(Boolean).join("\n\n"), launch) : prompt, task.id),
+            displayText: prompt,
+            ...(retryFirst ? { firstTurn: true } : {}),
+            ...(retry ? { retriedHandoffId: retry.id } : {}),
             attachments,
             behavior: interrupt
               ? "interrupt"
@@ -1933,6 +2182,7 @@ export function createTaskService(options: TaskServiceOptions) {
   let closed = false,
     shuttingDown: Promise<void> | undefined;
   parallel = createParallelService(store,options.parallel,{
+    resolveAttachments: options.resolveAttachments,
     async createChild(child) {
       const launch=await resolveConfig({...child},false,undefined,{protectedPaths:child.protectedPaths,projectRoot:child.projectRoot,parallelIsolation:child.parallelIsolation});
       return createCall("task.create",{initialPrompt:child.initialPrompt,title:child.title},child.cwd,launch,child);
@@ -1959,17 +2209,51 @@ export function createTaskService(options: TaskServiceOptions) {
   function close() {
     if (closed) return;
     closed = true;
+    restoreSignal.abort();
     parallel?.close();
     runner.close();
     store.db.close();
+  }
+  function taskLocation(taskId: string) {
+    const row = get(
+      `SELECT t.cwd, t.archived, w.cwd AS projectCwd, w.archived AS workspaceArchived, s.config AS segmentConfig
+       FROM tasks t
+       LEFT JOIN workspaces w ON w.id = t.workspaceId
+       LEFT JOIN segments s ON s.id = t.activeSegmentId
+       WHERE t.id = ?`,
+      taskId,
+    );
+    if (!row)
+      throw new TaskError("ERR_NOT_FOUND", "记录不存在或属于其他主机。");
+    const cfg = row.segmentConfig ? JSON.parse(row.segmentConfig) : {};
+    return {
+      cwd: String(row.cwd),
+      projectCwd: String(row.projectCwd ?? row.cwd),
+      archived: !!row.archived,
+      workspaceArchived: !!row.workspaceArchived,
+      envKey: cfg.envKey ?? undefined,
+    };
   }
   return {
     hostId,
     isReplay: !!replayTaskId,
     call,
+    taskLocation,
+    recoverInterruptedBranches,
     activeCount: () => runner.activeCount()+(parallel?.busy()??0)+creatingWorktrees.size,
     parallelCapabilities: () => parallel!.capabilities(),
-    checkTerminal(taskId:string) {
+    checkTerminal(taskId?: string, inputCwd?: string) {
+      if (!taskId) {
+        const cwd = directory(inputCwd);
+        const data = dirname(options.dataDir);
+        const memberRoot = join(dirname(data), ".glint-members-" + digest(realpathSync(data)).slice(0, 24));
+        const privateRoots = [options.dataDir, join(data, "parallel-files"), memberRoot];
+        const paths = workspacePathChecks();
+        if (privateRoots.some(root => paths.contains(root, cwd)) || parallel?.ownsRoot(cwd))
+          throw new TaskError("ERR_GROUP_MEMBER_BOUND", "此受管理目录不提供普通终端。");
+        if (parallel?.isMerging(cwd)) throw new TaskError("ERR_GROUP_BUSY", "此项目正在合入或撤销文件。");
+        return;
+      }
       const task=required("tasks",taskId);
       assertTaskExecutionPolicy(taskId);
       if(parallel?.isMerging(task.cwd)) throw new TaskError("ERR_GROUP_BUSY","此项目正在合入或撤销文件。");
@@ -1980,6 +2264,7 @@ export function createTaskService(options: TaskServiceOptions) {
     close,
     shutdown() {
       if (!shuttingDown) {
+        restoreSignal.abort();
         parallel?.close();
         shuttingDown = (async()=>{
           await Promise.allSettled([...creatingWorktrees.values()].map(item=>item.op));

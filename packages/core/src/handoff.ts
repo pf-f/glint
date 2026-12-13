@@ -8,14 +8,15 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { TaskError } from "../../protocol/src/tasks.ts";
+import { parseAttachmentReference, validAttachmentName } from "../../protocol/src/attachment-upload.ts";
 import type {
   FrozenAttachment,
   FrozenLaunch,
 } from "../../protocol/src/tasks.ts";
 
-import { attachmentLimits, attachmentText, supportedImage } from "./attachments.ts";
+import { attachmentLimits, attachmentMime, attachmentText, supportedImage } from "./attachments.ts";
 
 export function digest(bytes: string | Uint8Array) {
   return createHash("sha256").update(bytes).digest("hex");
@@ -41,62 +42,97 @@ export function workspacePath(cwd: string, path: string) {
     throw new TaskError("ERR_OUTSIDE_WORKSPACE", "文件位于任务目录之外。");
   return file;
 }
+/** Stream a frozen file from the already checked descriptor. Never reopen a workspace path. */
+export function hashAttachmentFile(fd: number, size: number, copyChunk?: (bytes: Buffer) => void) {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(Math.min(size + 1, 256 * 1024));
+  let offset = 0;
+  for (;;) {
+    const n = readSync(fd, buffer, 0, buffer.length, offset);
+    if (!n) break;
+    offset += n;
+    if (offset > size) break;
+    const bytes = buffer.subarray(0, n);
+    hash.update(bytes);
+    copyChunk?.(bytes);
+  }
+  if (offset !== size)
+    throw new TaskError("ERR_ATTACHMENT_CHANGED", "附件已变化，请重新选择。");
+  return hash.digest("hex");
+}
+
 export function readAttachments(
   cwd: string,
   input: unknown,
+  resolveUpload?: (reference: string) => { file: string; name: string; sha256?: string },
+  saveHostFile?: (fd: number, name: string, size: number, previous?: string) => { hostReference: string; sha256: string },
 ): FrozenAttachment[] {
   if (input === undefined || input === null) return [];
   if (!Array.isArray(input) || input.length > attachmentLimits.count)
     throw new TaskError("ERR_ATTACHMENTS", "每次最多选择 32 个附件。");
-  let total = 0;
+  let total = 0, inlineTotal = 0;
   return input.map((item) => {
     const path = typeof item === "string" ? item : item?.path;
     if (typeof path !== "string" || !path)
       throw new TaskError("ERR_ATTACHMENTS", "附件缺少目标主机上的路径。");
-    const real = workspacePath(cwd, path);
+    const upload = resolveUpload && parseAttachmentReference(path) ? resolveUpload(path) : undefined;
+    const locate = () => workspacePath(upload ? realpathSync(dirname(upload.file)) : cwd, upload?.file ?? path);
+    const real = locate();
     if (!statSync(real).isFile())
       throw new TaskError("ERR_ATTACHMENTS", "附件须为普通文件。");
     const fd = openSync(real, constants.O_RDONLY | (constants.O_NONBLOCK || 0) | (constants.O_NOFOLLOW || 0));
     try {
       const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.nlink !== 1 || stat.size > attachmentLimits.fileBytes || total + stat.size > attachmentLimits.totalBytes)
-        throw new TaskError(
-          "ERR_ATTACHMENTS",
-          "附件须为普通文件，单件最多 6 MiB，单次总计最多 16 MiB。可改为仅引用路径。",
-        );
-      const confirmed = statSync(workspacePath(cwd, path));
+      const { size } = stat;
+      if (!stat.isFile() || stat.nlink !== 1 || size > attachmentLimits.fileBytes || total + size > attachmentLimits.totalBytes)
+        throw new TaskError("ERR_ATTACHMENTS", "附件须为普通文件，单件最多 50 MiB，单次总计最多 100 MiB。");
+      const confirmed = statSync(locate());
       if (confirmed.dev !== stat.dev || confirmed.ino !== stat.ino || confirmed.nlink !== 1)
-        throw new TaskError(
-          "ERR_ATTACHMENTS",
-          "读取时附件路径已变化，请重新选择。",
-        );
-      const buffer = Buffer.alloc(stat.size + 1);
-      let offset = 0;
-      while (offset < buffer.length) {
-        const n = readSync(fd, buffer, offset, buffer.length - offset, null);
-        if (!n) break;
-        offset += n;
+        throw new TaskError("ERR_ATTACHMENT_CHANGED", "读取时附件路径已变化，请重新选择。");
+
+      const name = upload?.name ?? basename(real);
+      if (!validAttachmentName(name)) throw new TaskError("ERR_ATTACHMENT_UNSUPPORTED", "附件文件名无效。");
+      const header = Buffer.alloc(Math.min(12, size));
+      readSync(fd, header, 0, header.length, 0);
+      let mimeType = attachmentMime(header, name);
+      const image = supportedImage(mimeType);
+      const canInline = size <= attachmentLimits.inlineFileBytes &&
+        inlineTotal + size <= attachmentLimits.inlineTotalBytes;
+      if (!canInline && !saveHostFile)
+        throw new TaskError("ERR_ATTACHMENTS", "此环境仅支持内嵌附件，单件最多 6 MiB，总计最多 16 MiB。");
+
+      const info = { name, size, path: upload ? path : relative(cwd, resolve(cwd, path)) };
+      let result: FrozenAttachment | undefined;
+      if (canInline && (image || (!saveHostFile || size <= attachmentLimits.inlineTextBytes) &&
+          (mimeType.startsWith("text/") || mimeType === "application/json"))) {
+        const bytes = Buffer.allocUnsafe(size);
+        let offset = 0;
+        const sha256 = hashAttachmentFile(fd, size, (chunk) => {
+          offset += chunk.copy(bytes, offset);
+        });
+        if (!image) {
+          try { attachmentText(bytes); }
+          catch { mimeType = "application/octet-stream"; }
+        }
+        if (mimeType !== "application/octet-stream") {
+          inlineTotal += size;
+          result = { ...info, mimeType, sha256, bytesBase64: bytes.toString("base64") };
+        }
       }
-      if (offset !== stat.size)
-        throw new TaskError(
-          "ERR_ATTACHMENTS",
-          "读取时附件大小已变化，请重新预览。",
-        );
-      const bytes = buffer.subarray(0, offset);
-      const mimeType = typeof item?.mimeType === "string" ? item.mimeType : "application/octet-stream";
-      if (!supportedImage(mimeType)) {
-        try { attachmentText(bytes); }
-        catch { throw new TaskError("ERR_ATTACHMENT_UNSUPPORTED", "附件须为 UTF-8 文本或支持的图片，可改为仅引用路径。"); }
+      if (!result) {
+        if (!saveHostFile)
+          throw new TaskError("ERR_ATTACHMENT_UNSUPPORTED", "此环境仅支持内嵌文本和常用图片。");
+        const snapshot = upload ? { hostReference: path, sha256: hashAttachmentFile(fd, size) }
+          : saveHostFile(fd, name, size, item?.storage === "host_file" ? item.hostReference : undefined);
+        if (mimeType === "text/plain" && header.includes(0)) mimeType = "application/octet-stream";
+        result = { ...info, ...snapshot, mimeType, storage: "host_file", bytesBase64: "" };
       }
-      total += bytes.length;
-      return {
-        name: basename(real),
-        path: relative(cwd, resolve(cwd, path)),
-        bytesBase64: bytes.toString("base64"),
-        mimeType,
-        sha256: digest(bytes),
-        size: bytes.length,
-      };
+      const after = fstatSync(fd);
+      if (after.size !== size || after.nlink !== 1 || after.mtimeMs !== stat.mtimeMs ||
+          after.ctimeMs !== stat.ctimeMs || (upload?.sha256 && result.sha256 !== upload.sha256))
+        throw new TaskError("ERR_ATTACHMENT_CHANGED", "附件已变化，请重新选择。");
+      total += size;
+      return result;
     } finally {
       closeSync(fd);
     }

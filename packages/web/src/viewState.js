@@ -29,10 +29,10 @@ export function fileTabs(host, taskId) {
 
 // Store drafts separately so switching tasks or hosts never writes the previous
 // editor into the next task. The shared window state only holds navigation.
-export function draftKey(host, taskId, cwd) {
+export function draftKey(host, taskId, cwd, draftId) {
   return (
     "glint.draft.v2." +
-    JSON.stringify([host, taskId ? "task" : "new", taskId || cwd || ""])
+    JSON.stringify([host, taskId ? "task" : draftId ? "draft" : "new", taskId || draftId || cwd || ""])
   );
 }
 // Coalesce edits to one draft. Switching conversations still reads its latest
@@ -44,7 +44,7 @@ export function flushDrafts() {
   draftTimer = undefined;
   for (const [key, draft] of pendingDrafts) {
     try {
-      if (!draft.text && !draft.attachments?.length && !draft.reference && !draft.nextModel)
+      if (!draft.text && !draft.attachments?.length && !draft.reference && !draft.nextModel && !draft.launch && !draft.research && !draft.workspaceSourceTaskId)
         localStorage.removeItem(key);
       else localStorage.setItem(key, JSON.stringify(draft));
       pendingDrafts.delete(key);
@@ -69,7 +69,15 @@ export function readDraft(key) {
   }
 }
 export function writeDraft(key, draft) {
-  pendingDrafts.set(key, { ...draft });
+  const next = { ...draft };
+  // The editable text is the entire outgoing message. Drop local lookup data
+  // with the corresponding citation, including when the editor is cleared.
+  if (next.reviewSources) {
+    next.reviewSources = next.reviewSources.filter(item =>
+      next.text?.includes(item.short) || next.text?.includes(item.full));
+    if (!next.reviewSources.length) delete next.reviewSources;
+  }
+  pendingDrafts.set(key, next);
   if (!draftTimer) draftTimer = setTimeout(flushDrafts, 100);
 }
 // Carry only plain text when a new-task composer is pointed at an empty folder.

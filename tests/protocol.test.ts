@@ -138,6 +138,16 @@ test(
     assert.equal(JSON.parse(await readFile(config, "utf8")).nativeGrouping, "project");
     assert.equal((await call("settings.update", {values:{nativeGrouping:"glint"}})).result.settings.nativeGrouping, "glint");
     assert.equal((await call("settings.update", {values:{nativeGrouping:"off"}})).result.settings.nativeGrouping, "project");
+    // The UI can dismiss Settings and read it back before either write has
+    // completed. Queue all three frames in order, without waiting for replies.
+    const [, , readback] = await Promise.all([
+      call("settings.update", {values:{language:"en"}}),
+      call("settings.update", {values:{theme:"light"}}),
+      call("settings.get"),
+    ]);
+    const expected = { nativeGrouping:"project", language:"en", theme:"light" };
+    assert.deepEqual(readback.result.settings, expected);
+    assert.deepEqual(JSON.parse(await readFile(config, "utf8")), expected);
     const ref = {taskId:task.id};
     assert.deepEqual((await call("task.open", ref)).result.groupingStatus, {failed:false});
     assert.deepEqual((await call("task.groupingStatus", ref)).result, {failed:false});

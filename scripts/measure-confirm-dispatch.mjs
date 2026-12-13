@@ -60,7 +60,11 @@ globalThis.fetch = async (...args) => {
 const save = () => writeFile(join(out, "receipt.json"), JSON.stringify(receipt, null, 2) + "\n", { mode: 0o600 });
 let taskId, firstNative, firstBranch;
 try {
-  for (const file of ["providers/index.ts","providers/rpc.ts","providers/session.ts","tasks/runner.ts"])
+  for (const file of [
+    "providers/index.ts", "providers/rpc.ts", "providers/session.ts",
+    "providers/session-codex.ts", "providers/session-acp.ts", "providers/session-antigravity.ts",
+    "providers/session-opencode.ts", "providers/session-models.ts", "tasks/runner.ts",
+  ])
     receipt.source[file] = sha(await readFile(join(root,"packages/daemon/src",file)));
   const providers = mode === "--free-only" ? ["opencode"] : ["codex", "opencode"];
   for (const id of providers) {

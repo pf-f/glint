@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld("glint", {
   onEvent: (callback: (value: unknown) => void) => {
     const f = (_event: unknown, value: unknown) => callback(value);
     ipcRenderer.on("glint:event", f);
+    if (ipcRenderer.listenerCount("glint:event") === 1) ipcRenderer.send("glint:events-ready");
     return () => ipcRenderer.removeListener("glint:event", f);
   },
   pickDirectory: () => ipcRenderer.invoke("glint:pick", "directory"),
@@ -22,6 +23,8 @@ contextBridge.exposeInMainWorld("glint", {
   badge: (count: number) => ipcRenderer.send("glint:badge", count),
   openHostLogin: (hostId: string) =>
     ipcRenderer.invoke("glint:hostLogin", hostId),
+  authenticateSsh: (hostId: string, credential: string, kind: "password" | "passphrase", deployKey: boolean) =>
+    ipcRenderer.invoke("glint:hostAuthenticateSsh", hostId, credential, kind, deployKey),
   openProviderLogin: (host: string, provider: string) =>
     ipcRenderer.invoke("glint:login", host, provider),
   openNativeSession: (host: string, taskId: string, expectedSegmentId: string, destination?: string) =>

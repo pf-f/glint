@@ -47,10 +47,10 @@ test("OpenCode permits only an official free entry with complete zero rates", ()
 });
 test("OpenCode keeps proxy exclusions and reaches its own local ACP directory service directly", async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "glint-opencode-proxy-"));
-  const overrides = { HTTPS_PROXY: "http://proxy.example:8888", NO_PROXY: "a.example", no_proxy: "b.example" };
-  const original = Object.fromEntries(Object.keys(overrides).map(k => [k, process.env[k]]));
+  const proxyNames = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "all_proxy"];
+  const original = Object.fromEntries([...proxyNames, "NO_PROXY", "no_proxy"].map(k => [k, process.env[k]]));
   try {
-    Object.assign(process.env, overrides);
+    Object.assign(process.env, { NO_PROXY: "a.example", no_proxy: "b.example" });
     // Windows folds NO_PROXY and no_proxy into a single environment variable.
     if (process.platform === "win32") process.env.NO_PROXY = "a.example,b.example";
     // Only the child process and its proxy environment are under test here.
@@ -61,19 +61,23 @@ test("OpenCode keeps proxy exclusions and reaches its own local ACP directory se
     // Node starts the file named "acp" in the same way the native client receives its ACP subcommand.
     await writeFile(join(cwd, "acp"), `
       const fs = require("node:fs");
-      const { HTTPS_PROXY, NO_PROXY, no_proxy } = process.env;
-      fs.writeFileSync("proxy-result.json", JSON.stringify({ HTTPS_PROXY, NO_PROXY, no_proxy }));
+      const { HTTPS_PROXY, ALL_PROXY, NO_PROXY, no_proxy } = process.env;
+      fs.writeFileSync("proxy-result.json", JSON.stringify({ HTTPS_PROXY, ALL_PROXY, NO_PROXY, no_proxy }));
       require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
         const { id } = JSON.parse(line);
         console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "fixture complete" } }));
       });
     `);
-    await assert.rejects(session(cwd, { cwd, providerId: "opencode", binaryPath: process.execPath }, {}, true));
-    const child = JSON.parse(await readFile(join(cwd, "proxy-result.json"), "utf8"));
-    assert.equal(child.HTTPS_PROXY, overrides.HTTPS_PROXY);
-    assert.equal(child.no_proxy, child.NO_PROXY);
-    for (const host of ["a.example", "b.example", "127.0.0.1", "localhost", "::1", "[::1]"])
-      assert.ok(child.NO_PROXY.split(",").includes(host));
+    for (const key of ["HTTPS_PROXY", "ALL_PROXY"]) {
+      for (const name of proxyNames) delete process.env[name];
+      process.env[key] = "http://proxy.example:8888";
+      await assert.rejects(session(cwd, { cwd, providerId: "opencode", binaryPath: process.execPath }, {}, true));
+      const child = JSON.parse(await readFile(join(cwd, "proxy-result.json"), "utf8"));
+      assert.equal(child[key], process.env[key]);
+      if (process.platform !== "win32") assert.equal(child.no_proxy, child.NO_PROXY);
+      for (const host of ["a.example", "b.example", "127.0.0.1", "localhost", "::1", "[::1]"])
+        assert.ok((child.NO_PROXY ?? child.no_proxy).split(",").includes(host), key + " bypasses " + host);
+    }
   } finally {
     for (const [key, value] of Object.entries(original)) {
       if (value === undefined) delete process.env[key];

@@ -3,6 +3,7 @@ import { executionIdentity } from "./worktrees.ts";
 import { workspaceReadScope } from "../providers/permissions.ts";
 import { ulid } from "../../../core/src/ulid.ts";
 import { rpcError } from "../../../protocol/src/errors.ts";
+import { parseAttachmentReference } from "../../../protocol/src/attachment-upload.ts";
 import { randomUUID } from "node:crypto";
 import type {
   TaskAdapter,
@@ -17,6 +18,9 @@ import { saveObservation } from "./file-handoff.ts";
 import { materialScope, summarizeObservation } from "./file-observation.ts";
 import type { CaptureReview, ReviewCapture, ReviewInput } from "./review-diff.ts";
 
+const idleProviderMs = 30 * 60 * 1000;
+const silentTurnMs = 15 * 60 * 1000;
+
 type Slot = {
   handle?: AgentHandle;
   controller: AbortController;
@@ -25,6 +29,10 @@ type Slot = {
   thinking?: string;
   deltaTimer?: NodeJS.Timeout;
   stopTimer?: NodeJS.Timeout;
+  idleTimer?: NodeJS.Timeout;
+  quietTimer?: NodeJS.Timeout;
+  retiring?: Promise<void>;
+  stopReason?: string;
   abandoned?: boolean;
   pendingDelta?: { event: any; offset: number; text: string };
   promise?: Promise<void>;
@@ -158,7 +166,7 @@ export function createRunner(
       if (current) return current.answer;
       if (question)
         return Promise.resolve(
-          replay.decision === "answered" ? replay.answerText : {},
+          replay.decision === "answered" && !detail.isSecret && !detail.is_secret ? replay.answerText ?? {} : {},
         );
       return Promise.resolve(
         ["allow_once", "allow_task", "allow_session", "allow_branch_read"].includes(replay.decision)
@@ -247,11 +255,14 @@ export function createRunner(
       (typeof params.answerText !== "string" || !params.answerText.trim())
     )
       throw new TaskError("ERR_INVALID", "请输入回复。");
+    const detail = JSON.parse(row.detail);
+    const secret = item.question && (detail?.isSecret || detail?.is_secret);
+    const recorded = secret ? undefined : params.answerText;
     transaction(() => {
       const changed = run(
         "UPDATE approvals SET decision=?,answerText=?,decidedAt=? WHERE id=? AND decision IS NULL",
         params.decision,
-        params.answerText || null,
+        recorded || null,
         now(),
         row.id,
       );
@@ -269,13 +280,13 @@ export function createRunner(
       append(row.taskId, row.segmentId, "approval.resolved", {
         approvalId: row.id,
         decision: params.decision,
-        answerText: params.answerText,
+        ...(secret ? { privateAnswer: true } : { answerText: recorded }),
       });
     });
     waiting.delete(row.id);
     item.resolve(
       item.question
-        ? (params.answerText ?? {})
+        ? (params.decision === "answered" ? params.answerText : {})
         : params.decision === "deny"
           ? "deny"
           : "allow_once",
@@ -363,8 +374,14 @@ export function createRunner(
     if (!s) return;
     if (s.deliveryId)
       throw new TaskError("ERR_HANDOFF_SOURCE_BUSY", "原助理仍在处理任务。");
-    await s.handle?.close();
-    slots.delete(segmentId);
+    clearTimeout(s.idleTimer);
+    if (!s.retiring) {
+      s.retiring = Promise.resolve().then(() => s.handle?.close()).then(() => {
+        s.handle = undefined;
+        if (!s.deliveryId && slots.get(segmentId) === s) slots.delete(segmentId);
+      });
+    }
+    await s.retiring;
   }
   function discardQueue(segmentId: string, reason: string, keep = "") {
     for (const q of all(
@@ -400,7 +417,9 @@ export function createRunner(
     };
     if (slot.deliveryId)
       throw new TaskError("ERR_HANDOFF_SOURCE_BUSY", "当前工作段正在运行。");
+    clearTimeout(slot.idleTimer);
     slot.deliveryId = id;
+    slot.stopReason = undefined;
     slot.draft = "";
     slot.thinking = "";
     slots.set(segment.id, slot);
@@ -411,7 +430,7 @@ export function createRunner(
     const permitted = materialScope(env.cwd,env.launch.protectedPaths);
     const readOnly = env.launch.permissionMode === "read_only";
     const reviewInput = {taskId:d.taskId,dispatchId:id,cwd:env.cwd,protectedPaths:env.launch.protectedPaths,
-      readOnly, priority:[...(env.references ?? []), ...(env.attachments ?? []).map((a: Row) => a.path).filter(Boolean)]};
+      readOnly, priority:[...(env.references ?? []), ...(env.attachments ?? []).map((a: Row) => a.path).filter((path: unknown) => typeof path === "string" && !parseAttachmentReference(path))]};
     let beforeObservation: ReviewCapture | void;
     let afterAttempted = false;
     async function capture(stage:"before"|"after") {
@@ -427,6 +446,18 @@ export function createRunner(
         changedCount: readOnly && comparable ? after?.changes?.length ?? 0 : 0,
       },false);
       if (after && comparable && segment.branchId) saveObservation(store,d.taskId,segment.branchId,{seq:e.seq,dispatchId:id,observation:after.observation});
+    }
+    function refreshWatchdog() {
+      clearTimeout(slot.quietTimer);
+      slot.quietTimer = setTimeout(() => {
+        if (closed || slot.deliveryId !== id || slot.abandoned) return;
+        if (required("segments", d.segmentId).status === "paused_approval") {
+          refreshWatchdog();
+          return;
+        }
+        void stop(d.taskId, d.segmentId, "", "provider_silent").catch(() => {});
+      }, silentTurnMs);
+      slot.quietTimer.unref();
     }
     async function execute() {
       let currentStage = "retire";
@@ -448,6 +479,10 @@ export function createRunner(
         if (previous && env.launch.providerId === "opencode")
           adapter.beginHandoffPriceCheck?.(env.launch);
         await retire(previous);
+        if (slot.retiring) {
+          await slot.retiring;
+          slot.retiring = undefined;
+        }
         nextStage("workspace");
         checkExecution?.(d.taskId,env.cwd,env.launch);
         if (env.launch.workspaceIdentity && executionIdentity(env.cwd)!==env.launch.workspaceIdentity)
@@ -456,6 +491,12 @@ export function createRunner(
           await beforeFirstTurn?.({ taskId: d.taskId, cwd: env.cwd });
         retiring = false;
         if (closed || slot.abandoned) return;
+        if (required("segments", d.segmentId).status === "stopping" || slot.controller.signal.aborted) {
+          if (slot.handle) await slot.handle.close().catch(() => {});
+          slots.delete(d.segmentId);
+          cleaned = true;
+          throw Object.assign(new Error("用户已在投递前停止。"), { delivery: "not_sent" });
+        }
         if (!slot.handle) {
           nextStage("launch");
           const branch = segment.branchId
@@ -481,20 +522,27 @@ export function createRunner(
               onEvent: (event) => {
                 if (!closed && !slot.abandoned) {
                   const curr = getDispatch();
-                  if (curr) record(curr, slot, event);
+                  if (curr) {
+                    if (slot.quietTimer) refreshWatchdog();
+                    record(curr, slot, event);
+                  }
                 }
               },
-              onApproval: (req) => {
+              onApproval: async (req) => {
                 const curr = !closed && !slot.abandoned && getDispatch();
-                return curr
-                  ? approval(curr, req, false)
-                  : Promise.resolve("deny");
+                if (!curr) return "deny";
+                const answer = await approval(curr, req, false);
+                if (slot.quietTimer && !closed && !slot.abandoned) refreshWatchdog();
+                return answer;
               },
               onQuestion: async (req) => {
                 const curr = !closed && !slot.abandoned && getDispatch();
                 if (!curr) return { answers: {} };
-                if (!Array.isArray(req.questions) || !req.questions.length)
-                  return approval(curr, req, true);
+                if (!Array.isArray(req.questions) || !req.questions.length) {
+                  const answer = await approval(curr, req, true);
+                  if (slot.quietTimer && !closed && !slot.abandoned) refreshWatchdog();
+                  return answer;
+                }
                 const replies = await Promise.all(
                   req.questions.map(async (q: Row) => {
                     const answer = await approval(
@@ -515,6 +563,7 @@ export function createRunner(
                     ];
                   }),
                 );
+                if (slot.quietTimer && !closed && !slot.abandoned) refreshWatchdog();
                 return { answers: Object.fromEntries(replies) };
               },
             },
@@ -595,10 +644,14 @@ export function createRunner(
             saveObservation(store,d.taskId,undefined,{seq:dispatched.seq,dispatchId:id,observation:beforeObservation.observation},true);
         });
         sending = true;
+        refreshWatchdog();
         const result: RunResult = await slot.handle.send(
           env.compiledPrompt,
           env.attachments || [],
+          env.turnOptions,
         );
+        clearTimeout(slot.quietTimer);
+        slot.quietTimer = undefined;
         if (closed || slot.abandoned) return;
         flushDelta(slot);
         const afterObservation = await capture("after");
@@ -632,6 +685,7 @@ export function createRunner(
             append(d.taskId, d.segmentId, "agent.message", {
               text: result.text || slot.draft,
               incomplete: kind!=="reply",
+              ...(env.research ? { research: env.research } : {}),
               ...(slot.thinking ? { thinkingText: slot.thinking } : {}),
               dispatchId: id,
             });
@@ -666,11 +720,14 @@ export function createRunner(
               outcome: {kind,hasReply:!!replyText,denied,toolFailure,dispatchId:id},
               ...(result.status === "failed"
                 ? rpcError(
-                    new Error(result.error || "ERR_PROVIDER_TURN_FAILED"),
+                    Object.assign(
+                      new Error(result.error || "ERR_PROVIDER_TURN_FAILED"),
+                      result.errorCode ? { code: result.errorCode } : {},
+                    ),
                   ).data
                 : {}),
               ...(result.status === "interrupted"
-                ? { reason: "user_stop" }
+                ? { reason: slot.stopReason || "user_stop" }
                 : {}),
             },
           );
@@ -756,8 +813,13 @@ export function createRunner(
               uncertain ? "delivery.uncertain" : "delivery.rejected",
               { dispatchId: id, message: String(error?.message || error) },
             );
-          if (!sending && !received && delivery === "rejected" && error?.code === "ERR_CODEX_WRITER_BUSY")
-            append(d.taskId, d.segmentId, "delivery.draft_available", { dispatchId:id, reason:"codex_writer_busy" }, false);
+          if (delivery === "rejected" && status !== "status_uncertain") {
+            const reason = !sending && error?.code === "ERR_CODEX_WRITER_BUSY"
+              ? "codex_writer_busy"
+              : env.silent || env.retriedHandoffId ? "silent_handoff_rejected"
+                : !d.handoffId ? "turn_rejected" : undefined;
+            if (reason) append(d.taskId, d.segmentId, "delivery.draft_available", { dispatchId: id, reason }, false);
+          }
           append(d.taskId, d.segmentId, "segment." + status, {
             dispatchId: id,
             message: String(error?.message || error),
@@ -768,6 +830,8 @@ export function createRunner(
       } finally {
         if (beforeObservation && !afterAttempted) await discardReview?.(reviewInput).catch(() => {});
         clearTimeout(slot.stopTimer);
+        clearTimeout(slot.quietTimer);
+        slot.quietTimer = undefined;
         slot.deliveryId = undefined;
         slot.draft = "";
         slot.thinking = "";
@@ -794,6 +858,13 @@ export function createRunner(
             });
           });
           if (next) start(next);
+          else if (slots.get(segment.id) === slot && slot.handle?.loadSession === true && slot.handle.vendorSessionId) {
+            slot.idleTimer = setTimeout(() => {
+              if (slots.get(segment.id) === slot && !slot.deliveryId)
+                void retire(segment.id).catch(() => {});
+            }, idleProviderMs);
+            slot.idleTimer.unref();
+          }
         }
       }
     }
@@ -801,7 +872,8 @@ export function createRunner(
   }
   function canSteer(segmentId: string) {
     const slot = slots.get(segmentId);
-    return !!(slot?.deliveryId && slot.handle?.steer);
+    if (!slot?.deliveryId || !slot.handle?.steer) return false;
+    return slot.handle.canSteer ? slot.handle.canSteer() : true;
   }
   async function steer(id: string) {
     const d = required("deliveries", id),
@@ -854,11 +926,16 @@ export function createRunner(
             behavior: "steer",
             message: String(err?.message || err),
           });
+          if (state === "rejected")
+            append(d.taskId, d.segmentId, "delivery.draft_available", {
+              dispatchId: id,
+              reason: "steer_rejected",
+            }, false);
         });
       throw err;
     }
   }
-  async function stop(taskId: string, segmentId: string, keep = "") {
+  async function stop(taskId: string, segmentId: string, keep = "", reason = "user_stop") {
     const seg = required("segments", segmentId),
       slot = slots.get(segmentId);
     if (seg.status === "status_uncertain")
@@ -868,13 +945,17 @@ export function createRunner(
       if (!keep) transaction(() => discardQueue(segmentId, "user_stop"));
       return { status: "stopping" };
     }
+    clearTimeout(slot.quietTimer);
+    slot.quietTimer = undefined;
+    slot.stopReason = reason;
     transaction(() => {
       run("UPDATE segments SET status='stopping' WHERE id=?", segmentId);
       append(taskId, segmentId, "segment.stopping", {
         dispatchId: slot.deliveryId,
+        reason,
       });
       expire(required("deliveries", slot.deliveryId!), "expired");
-      discardQueue(segmentId, "user_stop", keep);
+      discardQueue(segmentId, reason, keep);
     });
     // Some upstreams acknowledge the interrupt but never finish the turn.
     // Fence this slot before releasing it so a late reply cannot update a restored branch.
@@ -885,16 +966,24 @@ export function createRunner(
       flushDelta(slot);
       transaction(() => {
         const d = required("deliveries", id!);
+        const unsent = d.state === "pending";
         if (d.state === "pending" || d.state === "dispatching") {
-          const state = d.state === "pending" ? "rejected" : "uncertain";
+          const state = unsent ? "rejected" : "uncertain";
           run("UPDATE deliveries SET state=? WHERE id=?", state, d.id);
           if (d.handoffId) run("UPDATE handoffs SET state=? WHERE id=?", state === "uncertain" ? "delivery_uncertain" : state, d.handoffId);
           append(taskId, segmentId, "delivery." + state, {dispatchId:id, reason:"interrupt_unconfirmed"});
+          if (unsent && (!d.handoffId || JSON.parse(d.envelope).silent))
+            append(taskId, segmentId, "delivery.draft_available", { dispatchId: d.id, reason: "interrupt_unconfirmed" }, false);
         }
         discardQueue(segmentId, "interrupt_unconfirmed");
-        run("UPDATE segments SET status='status_uncertain',endedAt=? WHERE id=?", now(), segmentId);
-        if (seg.branchId) run("UPDATE branches SET health='uncertain',revision=revision+1 WHERE id=?",seg.branchId);
-        append(taskId,segmentId,"segment.status_uncertain",{dispatchId:id,reason:"interrupt_unconfirmed"});
+        if (unsent) {
+          run("UPDATE segments SET status='interrupted',endedAt=? WHERE id=?", now(), segmentId);
+          append(taskId, segmentId, "segment.interrupted", { dispatchId: id, reason: slot.stopReason || "user_stop" });
+        } else {
+          run("UPDATE segments SET status='status_uncertain',endedAt=? WHERE id=?", now(), segmentId);
+          if (seg.branchId) run("UPDATE branches SET health='uncertain',revision=revision+1 WHERE id=? AND health<>'uncertain'", seg.branchId);
+          append(taskId, segmentId, "segment.status_uncertain", { dispatchId: id, reason: "interrupt_unconfirmed" });
+        }
       });
       slots.delete(segmentId);
       clearTimeout(slot.stopTimer);
@@ -903,7 +992,8 @@ export function createRunner(
     }
     slot.stopTimer = setTimeout(markUnconfirmed, 10_000);
     slot.stopTimer.unref();
-    if (slot.handle) void Promise.resolve().then(() => slot.handle!.interrupt()).catch(markUnconfirmed);
+    if (slot.handle && !slot.retiring)
+      void Promise.resolve().then(() => slot.handle!.interrupt()).catch(() => {});
     else slot.controller.abort();
     return {
       status: slots.get(segmentId)?.deliveryId ? "stopping" : "stopped",
@@ -915,10 +1005,19 @@ export function createRunner(
         "SELECT * FROM segments WHERE active=1 AND status IN('starting','working','paused_approval','stopping')",
       )) {
         discardQueue(seg.id, "host_restart");
-        for (const d of all(
-          "SELECT * FROM deliveries WHERE segmentId=? AND state IN('pending','dispatching','delivered')",
+        const unfinished = all(
+          `SELECT d.* FROM deliveries d WHERE d.segmentId=?
+            AND d.state IN('pending','dispatching','delivered')
+            AND NOT EXISTS (
+              SELECT 1 FROM events e WHERE e.segmentId=d.segmentId
+              AND e.type IN('segment.completed','segment.failed','segment.interrupted')
+              AND json_extract(e.payload,'$.dispatchId')=d.id
+            )`,
           seg.id,
-        )) {
+        );
+        const unsent = seg.status === "starting" && unfinished.length > 0 &&
+          unfinished.every(d => d.state === "pending");
+        for (const d of unfinished) {
           expire(d, "expired_on_restart");
           if (d.state === "pending" || d.state === "dispatching") {
             const state = d.state === "pending" ? "rejected" : "uncertain";
@@ -933,7 +1032,16 @@ export function createRunner(
               dispatchId: d.id,
               reason: "host_restart",
             });
+            if (state === "rejected" && (!d.handoffId || JSON.parse(d.envelope).silent))
+              append(d.taskId, seg.id, "delivery.draft_available", { dispatchId: d.id, reason: "host_restart" }, false);
           }
+        }
+        if (unsent) {
+          run("UPDATE segments SET status='interrupted',endedAt=? WHERE id=?", now(), seg.id);
+          append(seg.taskId, seg.id, "segment.interrupted", {
+            dispatchId: unfinished.at(-1)?.id, reason: "restart_before_dispatch",
+          });
+          continue;
         }
         run("UPDATE segments SET status='status_uncertain' WHERE id=?", seg.id);
         if (seg.branchId)
@@ -996,9 +1104,11 @@ export function createRunner(
       for (const [id, s] of entries) {
         if (!s.deliveryId) continue;
         const d = required("deliveries", s.deliveryId);
+        const seg = required("segments", id);
+        const unsent = d.state === "pending";
         expire(d, "expired_on_restart");
         if (["pending", "dispatching"].includes(d.state)) {
-          const state = d.state === "pending" ? "rejected" : "uncertain";
+          const state = unsent ? "rejected" : "uncertain";
           run("UPDATE deliveries SET state=? WHERE id=?", state, d.id);
           if (d.handoffId)
             run(
@@ -1010,10 +1120,34 @@ export function createRunner(
             dispatchId: d.id,
             reason: "shutdown_without_terminal_receipt",
           });
+          if (unsent && (!d.handoffId || JSON.parse(d.envelope).silent))
+            append(d.taskId, id, "delivery.draft_available", {
+              dispatchId: d.id,
+              reason: "shutdown_without_terminal_receipt",
+            }, false);
+        }
+        if (unsent) {
+          run("UPDATE segments SET status='interrupted',endedAt=? WHERE id=?", now(), id);
+          append(d.taskId, id, "segment.interrupted", {
+            dispatchId: d.id,
+            reason: "restart_before_dispatch",
+          });
+          continue;
         }
         run("UPDATE segments SET status='status_uncertain' WHERE id=?", id);
+        if (seg.branchId)
+          run(
+            "UPDATE branches SET health='uncertain',revision=revision+1 WHERE id=? AND health<>'uncertain'",
+            seg.branchId,
+          );
+        if (seg.vendorSessionId)
+          append(d.taskId, id, "segment.recovered_after_restart", {
+            vendorSessionId: seg.vendorSessionId,
+            requiresVerification: true,
+          });
         append(d.taskId, id, "segment.status_uncertain", {
           reason: "shutdown_without_terminal_receipt",
+          vendorSessionId: seg.vendorSessionId,
         });
       }
     });
@@ -1025,6 +1159,8 @@ export function createRunner(
     for (const s of slots.values()) {
       clearTimeout(s.deltaTimer);
       clearTimeout(s.stopTimer);
+      clearTimeout(s.idleTimer);
+      clearTimeout(s.quietTimer);
       s.controller.abort();
       void s.handle?.close().catch(() => {});
     }

@@ -1,16 +1,17 @@
+import { twoPagePdf } from "./pdf-fixture.mjs";
 import { build } from "vite";
 import { build as bundleHost } from "esbuild";
 /** Real Electron/Host interaction test. --live adds one short Codex turn in a throwaway workspace. */
 import { execFileSync } from "node:child_process";
 import { _electron, expect } from "@playwright/test";
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import assert from "node:assert/strict";
-import { WebSocket } from "ws";
+import { stopFixtureHost } from "./stop-fixture-host.mjs";
 
 const require = createRequire(import.meta.url);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -27,7 +28,9 @@ if ([live, liveRelay, fixture, replay].filter(Boolean).length > 1)
 let fixtureId, seededPreview;
 let failed = false;
 const checks = [];
-async function fixtureTaskService() {
+const mod = process.platform === "darwin" ? "Meta" : "Control";
+const terminalShortcut = (page) => page.keyboard.press(mod + "+j");
+async function fixtureTaskService({ startupTimeout = false, pricingFailure = false } = {}) {
   const { createTaskService } = await import(
     "../packages/daemon/src/tasks/service.ts"
   );
@@ -35,6 +38,12 @@ async function fixtureTaskService() {
     dataDir: join(data, "state"),
     adapter: {
       async open() {
+        if (pricingFailure) throw Object.assign(new Error("无法验证 OpenCode 官方免费价格，已阻止调用。"), {
+          code: "ERR_FREE_MODEL_UNCONFIRMED", delivery: "not_sent",
+        });
+        if (startupTimeout) throw Object.assign(new Error("助理启动超时，消息尚未发送。"), {
+          code: "ERR_PROVIDER_STARTUP_TIMEOUT", delivery: "not_sent",
+        });
         return {
           async send() {
             return {
@@ -50,80 +59,7 @@ async function fixtureTaskService() {
   });
 }
 let desktop, lastPage;
-function twoPagePdf(firstColor = "1 0 0") {
-  const stream = (color) => {
-    const content = color + " rg 0 0 200 240 re f\n";
-    return (
-      "<< /Length " + content.length + " >>\nstream\n" + content + "endstream"
-    );
-  };
-  const objects = [
-    "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 240] /Contents 4 0 R /Resources << >> >>",
-    stream(firstColor),
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 240] /Contents 6 0 R /Resources << >> >>",
-    stream("0 0 1"),
-  ];
-  let raw = "%PDF-1.4\n",
-    entries = ["0000000000 65535 f "];
-  for (const [i, object] of objects.entries()) {
-    entries.push(String(raw.length).padStart(10, "0") + " 00000 n ");
-    raw += i + 1 + " 0 obj\n" + object + "\nendobj\n";
-  }
-  raw += " ".repeat(160000) + "\n";
-  const offset = raw.length;
-  return (
-    raw +
-    "xref\n0 " +
-    entries.length +
-    "\n" +
-    entries.join("\n") +
-    "\ntrailer\n<< /Size " +
-    entries.length +
-    " /Root 1 0 R >>\nstartxref\n" +
-    offset +
-    "\n%%EOF\n"
-  );
-}
-
 const errors = [];
-async function stopHost() {
-  try {
-    const { port } = JSON.parse(
-      await readFile(join(data, "state/daemon.lock"), "utf8"),
-    );
-    const token = (
-      await readFile(join(data, "state/auth-token"), "utf8")
-    ).trim();
-    const ws = new WebSocket("ws://127.0.0.1:" + port + "/rpc");
-    await new Promise((ok, no) => {
-      ws.once("open", ok);
-      ws.once("error", no);
-    });
-    for (const [id, method, params] of [
-      ["auth", "system.hello", { token }],
-      ["shutdown", "system.shutdown", { stopRunningTasks: true }],
-    ]) {
-      const result = new Promise((ok, no) => {
-        const timer = setTimeout(
-          () => no(Error("Host shutdown timeout")),
-          3000,
-        );
-        ws.once("message", (b) => {
-          clearTimeout(timer);
-          ok(b);
-        });
-      });
-      ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
-      await result;
-    }
-    ws.close();
-    await delay(120);
-  } catch {
-    /* The temporary host may already be stopped. */
-  }
-}
 try {
   if (replay) {
     const { prepareDemo } = await import("../packages/desktop/src/relay-demo.ts");
@@ -135,6 +71,19 @@ try {
     "sample_id\tobserved_n\nS01\t1\nS02\t2\nS03\t1\n",
   );
   if (fixture) {
+    const catalogAgent = join(dir, "agy-fixture");
+    await writeFile(catalogAgent, [
+      "#!/bin/sh",
+      'case "$1" in',
+      '--version) printf "agy 1.0.0\\n" ;;',
+      'models) printf "gemini-fixture\\tGemini Fixture\\n" ;;',
+      `usage) printf '%s\\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}' ;;`,
+      '*) exit 1 ;;',
+      'esac',
+      "",
+    ].join("\n"), { mode: 0o700 });
+    await mkdir(join(data, "provider-settings"), { recursive: true });
+    await writeFile(join(data, "provider-settings", "antigravity.txt"), catalogAgent);
     await writeFile(join(work, "two-pages.pdf"), twoPagePdf());
     await mkdir(join(work, "raw_data"));
     await writeFile(join(work, "matrix.h5ad"), Buffer.from([0, 1, 0, 2]));
@@ -199,7 +148,12 @@ try {
         "",
         "```mermaid",
         "graph LR",
-        "A[Input] --> B[Output]",
+        "A[Input]",
+        "```",
+        "",
+        "```mermaid",
+        "graph LR",
+        "A[Raw CSV] --> B[Validate Schema] --> C[Aggregate Totals] --> D[Publish Report] --> E[Review Results] --> F[Deliver]",
         "```",
         "",
         "$$x^2$$",
@@ -257,16 +211,14 @@ try {
   });
   const page = await desktop.firstWindow();
   lastPage = page;
+  page.setDefaultTimeout(10000);
   page.on("pageerror", (e) => errors.push(e.message));
   if (!replay) {
-    await page.getByRole("heading", { name: "开始新的任务" }).waitFor();
-    await page
-      .getByRole("combobox", { name: "场景", exact: true })
-      .selectOption("software-dev");
-    await page
-      .getByRole("button", { name: /检查|修复|审查|测试/ })
-      .first()
-      .click({ timeout: 15000 });
+    await page.getByRole("heading", { name: "开始新的会话" }).waitFor();
+    await page.getByRole("button", { name: "更多会话操作", exact: true }).click();
+    await page.getByRole("combobox", { name: "启动预设", exact: true }).selectOption("software-dev");
+    await page.keyboard.press("Escape");
+    await page.getByRole("textbox", { name: "任务消息" }).fill("检查项目草稿");
     assert.ok(
       (await page.getByRole("textbox", { name: "任务消息" }).inputValue())
         .length > 1,
@@ -283,6 +235,7 @@ try {
     checks.push("unsent draft with its profile restored after window reload");
     const folder = page.locator(".folder-choice");
     const original = await folder.innerText();
+    await folder.click();
     await page.getByRole("button", { name: "输入目录路径…" }).click();
     const picker = page.getByRole("dialog");
     const path = picker.getByRole("textbox", { name: "目录" });
@@ -310,6 +263,7 @@ try {
     assert.equal(await page.getByRole("textbox", { name: "任务消息" }).inputValue(), draftBeforeReload);
     checks.push("directory preview, retry after folder restoration, cancel without changing draft");
     const editor = page.getByRole("textbox", { name: "任务消息" });
+    await folder.click();
     await page.getByRole("button", { name: "输入目录路径…" }).click();
     await path.fill(missing);
     await path.press("Enter");
@@ -327,8 +281,100 @@ try {
     await page.reload();
     await expect(editor).toHaveValue("latest text before folder confirmation");
     checks.push("directory change preserves the latest plain text before and after reload");
+    if (fixture) {
+      const capsule = page.getByRole("button", { name: "模型与思考强度", exact: true });
+      await capsule.click();
+      await page.getByRole("button", { name: "Antigravity", exact: true }).click();
+      await page.getByRole("option", { name: "gemini-fixture", exact: true }).click();
+      await expect(capsule).toContainText("Gemini Fixture");
+      const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlKuO8AAAAASUVORK5CYII=";
+      const csvText = "name,count\nAda,3\n";
+      // Chromium sends dragenter before a native drop. A synthetic drop alone
+      // never activates the overlay and misses a stopped bubbling event.
+      const dragged = join(dir, "desktop sample.csv");
+      await writeFile(dragged, csvText);
+      const dragSession = await page.context().newCDPSession(page);
+      const dragTo = async (element, ...actions) => {
+        const bounds = await element.boundingBox();
+        const x = Math.round(bounds.x + bounds.width / 2), y = Math.round(bounds.y + bounds.height / 2);
+        for (const type of actions) await dragSession.send("Input.dispatchDragEvent", {
+          type, x, y, data: { items: [], files: [dragged], dragOperationsMask: 1 },
+        });
+      };
+      const overlay = page.locator(".drop-overlay");
+      await editor.evaluate(input => {
+        input.addEventListener("drop", e => { input.dataset.drop = e.isTrusted ? "native" : "synthetic"; }, { once:true });
+      });
+      await dragTo(editor, "dragEnter", "dragOver");
+      await expect(overlay).toBeVisible();
+      await dragTo(editor, "drop");
+      await expect(editor).toHaveAttribute("data-drop", "native");
+      await expect(overlay).toHaveCount(0, { timeout: 800 });
+      await expect(page.locator(".attachments button")).toHaveCount(1);
+      await expect(editor).toHaveValue("latest text before folder confirmation");
+      for (const end of ["escape", "cancel", "blur"]) {
+        await dragTo(editor, "dragEnter", "dragOver");
+        await expect(overlay).toBeVisible();
+        if (end === "escape") await page.keyboard.press("Escape");
+        if (end === "blur") await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+        await dragTo(editor, "dragCancel");
+        await expect(overlay).toHaveCount(0, { timeout: end === "cancel" ? 3000 : 800 });
+        await expect(page.locator(".attachments button")).toHaveCount(1);
+      }
+      await dragSession.detach();
+      checks.push("native input drop attached exactly once, cleared the overlay, and Escape, missing leave and blur cancelled without new uploads");
+      await editor.evaluate((input, { png }) => {
+        const paste = new DataTransfer();
+        paste.items.add(new File([Uint8Array.from(atob(png), (byte) => byte.charCodeAt(0))], "clipboard.png", { type: "image/png" }));
+        input.dispatchEvent(new ClipboardEvent("paste", { clipboardData: paste, bubbles: true, cancelable: true }));
+      }, { png: pngBase64 });
+      const csv = page.locator(".attachments").getByRole("button", { name: "desktop sample.csv" });
+      const png = page.locator(".attachments").getByRole("button", { name: "clipboard.png" });
+      await expect(csv).toBeVisible();
+      await expect(png).toBeVisible();
+      const uploads = join(data, "uploads");
+      const stored = new Map();
+      for (const id of await readdir(uploads)) {
+        stored.set(await readFile(join(uploads, id, "name"), "utf8"), await readFile(join(uploads, id, "content")));
+      }
+      assert.equal(stored.get("desktop sample.csv").toString(), csvText);
+      assert.deepEqual(stored.get("clipboard.png"), Buffer.from(pngBase64, "base64"));
+      await folder.click();
+      await page.getByRole("button", { name: "输入目录路径…" }).click();
+      await path.fill(work);
+      await path.press("Enter");
+      await confirm.click();
+      await page.reload();
+      await expect(editor).toHaveValue("latest text before folder confirmation");
+      await expect(csv).toBeVisible();
+      await expect(png).toBeVisible();
+      await expect(capsule).toContainText("Gemini Fixture");
+      checks.push("renderer paste PNG and drop CSV retained exact uploaded bytes, draft text, and selected model after changing project and reloading");
+      await editor.evaluate((input) => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([new Uint8Array(36 * 1024 * 1024)], "cancel-me.bin"));
+        input.dispatchEvent(new DragEvent("drop", { dataTransfer: transfer, bubbles: true, cancelable: true }));
+      });
+      await page.getByRole("button", { name: "取消上传", exact: true }).click();
+      await expect(page.locator(".attachment-uploading")).toHaveCount(0);
+      await expect(page.locator(".attachments button")).toHaveCount(2);
+      assert.equal((await readdir(uploads)).length, 2);
+      checks.push("cancelling a large upload removed the staging file and preserved both existing uploads");
+      for (const id of await readdir(uploads)) {
+        if ((await readFile(join(uploads, id, "name"), "utf8")) === "desktop sample.csv")
+          await rm(join(uploads, id), { recursive: true });
+      }
+      await page.reload();
+      await expect(page.locator("button.missing-upload")).toHaveText("desktop sample.csv");
+      const submit = page.getByRole("button", { name: "发送消息", exact: true });
+      await expect(submit).toBeDisabled();
+      await csv.click();
+      await expect(png).toBeVisible();
+      await expect(submit).toBeEnabled();
+      checks.push("unavailable upload was identified after reload, blocked sending and could be removed separately");
+    }
     await editor.fill("");
-    checks.push("profile starter populates a draft");
+    checks.push("launch preset can be chosen without sending a task");
   }
   const rpc = (method, params = {}) =>
     page.evaluate(
@@ -354,8 +400,13 @@ try {
   assert.equal((await rpc("settings.get")).settings.theme, "dark");
   checks.push("language and appearance saved by the real host");
   if (!replay) {
+    const draftTab = page.locator('.workspace-tab-title[aria-current="page"]');
+    await expect(draftTab).toHaveText("New chat");
+    await page.reload();
+    await expect(draftTab).toHaveText("New chat");
+    checks.push("the active draft tab follows the language switch and survives reload");
     await page
-      .getByRole("button", { name: "Search tasks", exact: false })
+      .getByRole("button", { name: "Search", exact: true })
       .first()
       .click();
     await page
@@ -363,11 +414,22 @@ try {
       .fill("no such task");
     await page.getByText("No matching tasks").waitFor();
     await page.keyboard.press("Escape");
-    await page.getByRole("button", { name: "Toggle workspace panel" }).click();
-    await page
-      .getByText("Create a task to browse files and results here.")
-      .waitFor();
-    checks.push("keyboard modal and workspace panel");
+    await page.getByRole("button", { name: /Files and changes/ }).click();
+    await page.locator(".inspector").waitFor();
+    await terminalShortcut(page);
+    const terminal = page.locator(".terminal-drawer .terminal-wrap[data-terminal-id]");
+    await terminal.waitFor();
+    const terminalId = await terminal.getAttribute("data-terminal-id");
+    await page.getByRole("button", { name: "Hide terminal", exact: true }).click();
+    await terminalShortcut(page);
+    await expect(terminal).toHaveAttribute("data-terminal-id", terminalId);
+    await page.getByRole("button", { name: "Hide terminal", exact: true }).click();
+    await page.getByRole("button", { name: "Add tab", exact: true }).click();
+    await page.getByRole("button", { name: "Open terminal tab", exact: true }).click();
+    await expect(page.locator(".terminal-tab .terminal-wrap")).toHaveAttribute("data-terminal-id", terminalId);
+    await page.getByRole("button", { name: "Close tab · Terminal", exact: true }).click();
+    await expect(page.getByRole("textbox", { name: "Task message" })).toBeVisible();
+    checks.push("keyboard search, Files and Changes, taskless PTY, retained shell and terminal tab");
   }
   if (liveRelay)
     await (
@@ -382,15 +444,15 @@ try {
     }, work);
     await page.locator(".folder-choice").click();
     await page.getByRole("button", { name: "Choose a folder…", exact:true }).click();
-    await page
-      .getByRole("combobox", { name: "Choose agent" })
-      .selectOption("codex");
+    await page.getByRole("button", { name: "Model and reasoning effort" }).click();
+    await page.getByRole("button", { name: "Codex", exact: true }).click();
+    await page.getByRole("option", { name: "Provider default", exact: true }).click();
     await page
       .getByRole("textbox", { name: "Task message" })
       .fill("Reply with UI_SMOKE_OK. Do not call tools or change files.");
     await page.getByRole("button", { name: "Send message" }).click();
     await page.waitForFunction(
-      () => !!document.querySelector(".task-heading h1"),
+      () => !!document.querySelector(".message.user"),
       {},
       { timeout: 65000 },
     );
@@ -398,7 +460,7 @@ try {
     await page.getByRole("cell", { name: "S02" }).waitFor();
     await page.getByRole("button", { name: "observed_n", exact: true }).click();
     checks.push("real task workspace and sortable TSV");
-    await page.getByRole("button", { name: "Terminal", exact: true }).click();
+    await terminalShortcut(page);
     const terminal = page.locator(".xterm-helper-textarea");
     await terminal.waitFor();
     await terminal.focus();
@@ -425,7 +487,7 @@ try {
     const rows = await rpc("task.list");
     assert.equal(rows.tasks.length, 1);
     await page
-      .getByRole("button", { name: "Search tasks", exact: false })
+      .getByRole("button", { name: "Search", exact: true })
       .first()
       .click();
     await page
@@ -448,8 +510,26 @@ try {
     checks.push("Codex response displayed in the task timeline");
   }
   if (fixture) {
-    await page.getByRole("button", { name: /Renderer file checks/ }).click();
+    const workFolder = await realpath(work);
+    const project = page.locator(".project-line").getByTitle(workFolder, { exact: true });
+    if (await project.getAttribute("aria-expanded") === "false") await project.click();
+    await page.locator(".project-tasks").getByRole("button", { name: "Renderer file checks", exact: true }).click();
     const btn = (name) => page.getByRole("button", { name, exact: true });
+    await expect(page.locator(".message.user")).toBeVisible();
+    await expect(page.locator(".message.user .message-content")).toHaveText("Offline renderer fixture.");
+    await page.locator(".message.agent").getByRole("button", { name: "Fork in new tab", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Continue the fork" })).toBeVisible();
+    await page.getByText("Chat history summary", { exact: true }).click();
+    await expect(page.locator(".draft-reference pre")).toContainText("Offline renderer fixture.");
+    const forkEditor = page.getByRole("textbox", { name: "Task message" });
+    await forkEditor.fill("An independent fork draft");
+    await page.locator(".workspace-tabs").getByRole("button", { name: "Renderer file checks", exact: true }).click();
+    await expect(page.locator(".message.agent")).toBeVisible();
+    await page.locator(".workspace-tabs").getByRole("button", { name: "Forked chat", exact: true }).click();
+    await expect(forkEditor).toHaveValue("An independent fork draft");
+    await page.locator(".workspace-tabs").getByRole("button", { name: "Renderer file checks", exact: true }).click();
+    assert.equal((await rpc("task.list")).tasks.length, 1);
+    checks.push("completed turn fork opened a sibling tab with frozen history, isolated draft, and no dispatch");
     await page
       .locator(".file-line")
       .filter({ hasText: "raw_data" })
@@ -475,7 +555,7 @@ try {
       .locator(".pane-empty code")
       .getByText(/matrix.h5ad/)
       .waitFor();
-    await btn("Diff").click();
+    await btn("Changes").click();
     await page
       .locator(".diff-file")
       .filter({ hasText: "version.txt" })
@@ -484,6 +564,7 @@ try {
     await btn("Toggle split view").click();
     assert.ok(await page.locator(".split-diff").first().isVisible());
     await btn("Files").click();
+    await page.getByRole("button", { name: /Settings/ }).first().click();
     await btn("Profiles").first().click();
     await page.locator(".profile-row").first().click();
     await btn("Preview export").click();
@@ -557,9 +638,37 @@ try {
       .locator(".doc-preview .katex")
       .first()
       .waitFor({ timeout: 15000 });
-    await page.locator(".doc-preview .diagram svg").first().waitFor();
+    {
+      const diagrams = page.locator(".doc-preview .diagram");
+      await diagrams.nth(1).locator("svg").first().waitFor();
+      const wide = diagrams.nth(1);
+      const viewport = wide.locator(".diagram-viewport");
+      const toggle = wide.getByRole("button", { name: "Fit width", exact: true });
+      await toggle.waitFor();
+      await expect(diagrams.first().getByRole("button")).toHaveCount(0);
+      assert.equal(await diagrams.locator("svg :is(foreignObject,script,image,a,filter),svg [href]").count(), 0);
+      const size = () => viewport.evaluate(node => ({
+        scale: node.querySelector("svg").getScreenCTM().a,
+        overflow: node.scrollWidth - node.clientWidth,
+        parentOverflow: node.closest(".markdown").scrollWidth - node.closest(".markdown").clientWidth,
+      }));
+      const original = await size();
+      assert.ok(original.scale >= 0.99 && original.overflow > 0 && original.parentOverflow <= 1);
+      await viewport.focus();
+      await page.keyboard.press("ArrowRight");
+      await expect.poll(() => viewport.evaluate(node => node.scrollLeft)).toBeGreaterThan(0);
+      await toggle.press("Enter");
+      const actual = wide.getByRole("button", { name: "Actual size", exact: true });
+      await expect(actual).toBeFocused();
+      const fitted = await size();
+      assert.ok(fitted.scale < original.scale && fitted.overflow <= 1);
+      await actual.press("Space");
+      await expect(toggle).toBeFocused();
+      assert.deepEqual(await size(), original);
+    }
     checks.push(
       "Markdown table, KaTeX and Mermaid rendered from a workspace file",
+      "Wide Mermaid diagrams scroll locally at natural size and toggle fit by keyboard; compact diagrams omit controls",
     );
     await page.getByRole("button", { name: "Files", exact: true }).click();
     await page.getByRole("button", { name: "plot.png", exact: true }).click();
@@ -684,11 +793,8 @@ try {
       BrowserWindow.getAllWindows()[0].setSize(1280, 820),
     );
     await page.waitForFunction(() => innerWidth >= 1200);
-    await page
-      .getByRole("button", {
-        name: "Reopen handoff draft · " + seededPreview.digest.slice(0, 8),
-      })
-      .click();
+    await btn("More chat actions").click();
+    await btn("Reopen handoff draft").click();
     await page.locator("pre.frozen").waitFor();
     await page
       .getByRole("dialog")
@@ -710,7 +816,7 @@ try {
     checks.push(
       "handoff frozen attachment inspected, cancelled; no new segment created",
     );
-    await page.getByRole("button", { name: "Terminal", exact: true }).click();
+    await terminalShortcut(page);
     const shell = page.locator(".terminal-wrap[data-terminal-id]");
     await shell.waitFor();
     const original = await shell.getAttribute("data-terminal-id");
@@ -762,14 +868,70 @@ try {
       prefix,
     );
     checks.push(
-      "open inspector automatically attached a new real PTY after an offline segment handoff; shell reported the selected venv",
+      "terminal drawer attached a new real PTY after a fixture handoff; shell reported the selected venv",
     );
+    await terminalShortcut(page);
+    const failing = await fixtureTaskService({ startupTimeout: true });
+    let failedTask;
+    try {
+      ({ task: failedTask } = await failing.call("task.create", {
+        cwd: work, providerId: "antigravity", title: "Unsent prompt",
+        initialPrompt: "Check the totals.", attachments: ["counts.tsv"],
+      }));
+      await failing.waitForIdle();
+    } finally {
+      failing.close();
+    }
+    await page.reload();
+    await page.locator(".project-tasks").getByRole("button", {name: "Unsent prompt", exact:true}).click();
+    await expect(page.locator(".failed-turn")).toContainText("timed out before sending");
+    await expect(page.locator(".message.user")).toContainText("Unsent");
+    await expect(page.locator(".message.user").getByRole("button", {name:"Fork in new tab"})).toHaveCount(0);
+    const retryEditor = page.getByRole("textbox", { name: "Task message" });
+    await retryEditor.fill("Updated requirement.");
+    if (process.env.GLINT_UI_RECOVERY_DIR) {
+      await mkdir(process.env.GLINT_UI_RECOVERY_DIR, {recursive:true});
+      await page.screenshot({path:join(process.env.GLINT_UI_RECOVERY_DIR,"01-failed.png")});
+    }
+    await btn("Return to draft").click();
+    await expect(retryEditor).toHaveValue("Updated requirement.\n\nCheck the totals.");
+    await expect(page.locator(".attachments")).toContainText("counts.tsv");
+    await expect(btn("Return to draft")).toHaveCount(0);
+    await expect(page.locator(".message.user")).toContainText("Draft restored");
+    await expect(page.locator(".timeline")).not.toContainText("Restore the draft to retry");
+    await expect(page.locator(".message.user .turn-footer")).toHaveCSS("opacity","1");
+    await expect(page.locator(".failed-turn")).toHaveCount(0);
+    const restored = await rpc("task.open", {taskId:failedTask.id});
+    assert.equal(restored.queuedDrafts.length, 0);
+    assert.equal(restored.segments.length, 1);
+    assert.equal(restored.events.filter(e => e.type === "user.message").length, 1);
+    if (process.env.GLINT_UI_RECOVERY_DIR)
+      await page.screenshot({path:join(process.env.GLINT_UI_RECOVERY_DIR,"02-restored.png")});
+    checks.push("startup timeout restored the unsent text and attachment next to an existing draft, without a second dispatch");
+    const noPrice = await fixtureTaskService({ pricingFailure: true });
+    try {
+      await noPrice.call("task.create", {
+        cwd: work, providerId: "opencode", modelId: "opencode/fixture",
+        title: "Unverified price", initialPrompt: "Check pricing.",
+      });
+      await noPrice.waitForIdle();
+    } finally {
+      noPrice.close();
+    }
+    await page.reload();
+    await page.locator(".project-tasks").getByRole("button", {name:"Unverified price", exact:true}).click();
+    await expect(page.locator(".failed-turn")).toContainText("OpenCode pricing could not be verified");
+    await expect(page.locator(".failed-turn")).not.toContainText("无法验证");
+    await expect(page.locator(".message.user")).toContainText("Unsent");
+    checks.push("English timeline translates an undelivered pricing failure from its code");
   }
   if (replay) {
     const { tasks } = await rpc("task.list");
     assert.equal(tasks[0].readOnly, true);
     await page.getByText("Read-only replay", { exact: true }).waitFor();
-    await page.getByRole("button", { name: "Review receipt" }).nth(1).click();
+    const switchNote = page.locator(".switch-note").nth(1);
+    await switchNote.locator("summary").click();
+    await switchNote.getByRole("button", { name: "View handoff record" }).click();
     await page.getByText("Recorded handoff", { exact: true }).waitFor();
     await page.locator(".route-summary").getByText("Antigravity → OpenCode").waitFor();
     await page.getByRole("button", { name: "Close", exact: true }).last().click();
@@ -786,12 +948,8 @@ try {
     checks.push(
       "sample links open the corresponding local file preview",
     );
-    assert.equal(
-      await page
-        .getByRole("button", { name: "Terminal", exact: true })
-        .isDisabled(),
-      true,
-    );
+    await terminalShortcut(page);
+    await expect(page.locator(".terminal-area")).toHaveCount(0);
     assert.equal(
       await page.getByRole("textbox", { name: "Task message" }).count(),
       0,
@@ -858,6 +1016,7 @@ try {
           .join(" ")
           .slice(0, 400),
         title: await lastPage.title(),
+        sidebar: (await lastPage.locator(".sidebar").allTextContents()).join(" ").slice(0, 650),
         hostLogTail: (
           await readFile(join(data, "logs/daemon.log"), "utf8").catch(() => "")
         ).slice(-2200),
@@ -876,7 +1035,7 @@ try {
       clearTimeout(kill);
     }
   }
-  await stopHost();
+  await stopFixtureHost(data);
   if (failed && liveRelay && process.env.GLINT_KEEP_UI_FAILURE === "1")
     console.error("Retained isolated UI evidence:", dir);
   else await rm(dir, { recursive: true, force: true });

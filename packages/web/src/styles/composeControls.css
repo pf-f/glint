@@ -1,0 +1,78 @@
+.compose-controls.turn-controls {
+  --turn-size: var(--control-size);
+  column-gap: 3px;
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+.turn-controls.compose-controls .composer-select,
+.turn-controls.compose-controls .model-capsule {
+  font-size: 13px;
+  padding-inline: 7px;
+}
+.turn-controls .capsule-agent { color: var(--muted); font-weight: 500; }
+.turn-controls .capsule-model { color: var(--ink); font-weight: 550; }
+.turn-controls .model-capsule { flex: 0 1 auto; min-width: 76px; }
+.turn-controls.compose-controls .composer-select { flex-shrink: 0; }
+.turn-controls .composer-select:has(:disabled:checked),
+.turn-controls .composer-select:has(select:disabled) { opacity: .6; }
+.turn-controls .composer-select select:disabled { cursor: not-allowed; }
+.turn-controls.compose-controls .speed-select,
+.turn-controls.compose-controls .icon-button {
+  height: var(--turn-size);
+  width: var(--turn-size);
+  min-height: var(--turn-size);
+  padding: 0;
+  justify-content: center;
+}
+.turn-controls .speed-select[data-enabled="true"] {
+  background: var(--yellowwash);
+  color: var(--state-needs);
+}
+.turn-controls .speed-select[data-enabled="true"] svg { fill: currentColor; }
+.turn-controls .speed-select:hover,
+.turn-controls .speed-select:focus-within { color: var(--state-needs); }
+.turn-controls .icon-button.active:hover:not(:disabled) { background: var(--accent-wash); }
+.turn-controls .right { flex-shrink: 0; }
+.turn-summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 2px 1px 5px;
+  color: var(--accent-ink);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.turn-summary span { min-width: 0; overflow-wrap: anywhere; }
+.turn-summary .icon-button { height: 23px; min-height: 23px; width: 23px; }
+.turn-summary .icon-button svg { height: 14px; width: 14px; }
+
+@container (max-width: 685px) {
+  .turn-controls .capsule-agent { display: none; }
+  .turn-controls .environment-select .select-display { display: none; }
+  .turn-controls.compose-controls .model-capsule { max-width: 29cqi; }
+}
+@container (max-width: 580px) {
+  .turn-controls.compose-controls .composer-select:not(.speed-select),
+  .turn-controls.compose-controls .model-capsule {
+    gap: 4px;
+    padding-inline: 4px;
+    font-size: 12px;
+  }
+  .turn-controls .permission-select .select-full { display: none; }
+  .turn-controls .permission-select .select-short { display: inline; }
+  .turn-controls .environment-select .select-chevron { display: none; }
+}
+@container (max-width: 480px) {
+  .compose-controls.turn-controls { column-gap: 1px; --turn-size: 29px; }
+  .turn-controls .reasoning-select .select-display { display: none; }
+  .turn-controls .composer-select .select-chevron { display: none; }
+  .turn-controls.compose-controls .model-capsule { max-width: 30cqi; }
+}
+@container (max-width: 365px) {
+  .turn-controls .permission-select .select-short { display: none; }
+  .turn-controls .capsule-arrow { display: none; }
+  .turn-controls.compose-controls .model-capsule { max-width: clamp(58px, 100cqi - 211px, 117px); }
+}
+@container (max-width: 305px) {
+  .compose-controls.turn-controls { --turn-size: 26px; }
+}

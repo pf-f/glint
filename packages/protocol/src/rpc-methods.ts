@@ -1,6 +1,32 @@
-import type { ProviderId, PermissionMode, TaskEvent } from "./tasks.ts";
+import type { AttachmentUploadRequest, AttachmentUploadResult } from "./attachment-upload.ts";
+import type { ProviderId, PermissionMode, TaskEvent, TurnOptions } from "./tasks.ts";
 
 export type RecordFields = Record<string, unknown>;
+export type ResearchCalculation = {
+  group: number;
+  value: number;
+  observed: number;
+  operation: "mean" | "median" | "sum" | "min" | "max" | "count";
+};
+export type ResearchComparison = {
+  group: string;
+  valid: number;
+  missing: number;
+  computed: number | null;
+  reported: number | null;
+  status: "match" | "close" | "different" | "absent" | "extra";
+};
+export type QuotaWindow = {
+  remainingPercent: number;
+  durationMinutes?: number;
+  resetsAt?: string;
+  group?: "gemini" | "claude-gpt" | "individual" | `group-${number}`;
+};
+export type QuotaSnapshot = {
+  remainingQuota: number;
+  quotaCheckedAt: string;
+  quotaWindows: QuotaWindow[];
+};
 type Method<P, R> = { params: P; result: R };
 type Empty = Record<string, never>;
 type TaskRef = { taskId: string; hostId?: string };
@@ -114,6 +140,9 @@ export interface RpcMethodMap {
         parallelGroups: boolean;
         parallelReview: boolean;
         singleReviewer?: boolean;
+        reviewReplacement?: boolean;
+        conversationReview?: boolean;
+        conversationReviewAttachment?: boolean;
         singleReviewFollowUp?: boolean;
         parallelTurnResults?: boolean;
         parallelWrite: boolean;
@@ -169,8 +198,17 @@ export interface RpcMethodMap {
     {
       reachable: boolean;
       error?: string;
-      bootstrapCommandPreview?: string;
+      errorCode?: string;
+      hostKey?: { algorithm: string; fingerprint: string };
     } & RecordFields
+  >;
+  "host.verifySshKey": Method<
+    HostRef & { algorithm: string; fingerprint: string },
+    { reachable: boolean; errorCode?: string } & RecordFields
+  >;
+  "host.authenticateSsh": Method<
+    HostRef & { credential: string; kind: "password" | "passphrase"; deployKey?: boolean },
+    { reachable: boolean; errorCode?: string; keyDeployed?: boolean; temporaryAuth?: boolean } & RecordFields
   >;
   "host.bootstrapAndConnect": Method<
     HostRef & { confirmBootstrap: boolean },
@@ -194,7 +232,7 @@ export interface RpcMethodMap {
   >;
   "provider.list": Method<
     { forceRefresh?: boolean; cachedOnly?: boolean; providerId?: ProviderId },
-    { providers: RecordFields[] }
+    { providers: (RecordFields & Partial<QuotaSnapshot>)[] }
   >;
   "provider.setBinaryPath": Method<
     ProviderRef & { customPath: string | null },
@@ -204,6 +242,7 @@ export interface RpcMethodMap {
     ProviderRef & {
       forceRefresh?: boolean;
       cachedOnly?: boolean;
+      preferCached?: boolean;
       cwd?: string;
       checkTaskSession?: boolean;
       modelId?: string;
@@ -253,6 +292,7 @@ export interface RpcMethodMap {
       missingPackages: string[];
     }
   >;
+  "attachment.upload": Method<AttachmentUploadRequest, AttachmentUploadResult>;
   "fs.listDir": Method<
     { dirPath?: string; taskId?: string; showHidden?: boolean },
     { entries: RecordFields[]; currentPath: string; parentPath: string | null }
@@ -290,12 +330,15 @@ export interface RpcMethodMap {
   "workspace.list": Method<Empty, { workspaces: RecordFields[] }>;
   "task.create": Method<
     Launch & {
+      turnOptions?: TurnOptions;
       cwd?: string;
       title?: string;
       initialPrompt: string;
       referenceId?: string;
       referenceDigest?: string;
+      research?: { sourceSeq?: number };
       attachments?: unknown[];
+      relayFiles?: { path: string; sha256: string }[];
       requestId?: string;
     },
     {
@@ -304,6 +347,11 @@ export interface RpcMethodMap {
       initialEvents: TaskEvent[];
       dispatchId: string;
     }
+  >;
+  "task.researchCheck": Method<
+    TaskRef & { seq: number; source?: number; sha256?: string; check?: ResearchCalculation },
+    { sources: { name: string; seq: number; sha256: string; inline: boolean }[];
+      columns?: string[]; rowCount?: number; comparison?: ResearchComparison[] }
   >;
   "task.open": Method<
     TaskRef & {
@@ -316,24 +364,35 @@ export interface RpcMethodMap {
     Page & {
       task: Summary;
       segments: Segment[];
+      relayFiles?: { path: string; name: string; sha256: string; selected: boolean; seq: number; position: number; size?: number }[];
       pendingApprovals: RecordFields[];
       groupingStatus: {failed: boolean};
+      liveDispatchId?: string | null;
+      liveDraftThinking?: string;
       liveDraftText: string;
     }
   >;
   "task.sendPrompt": Method<
     TaskRef & {
+      turnOptions?: TurnOptions;
+      expectedSegmentId?: string;
       prompt: string;
+      research?: { sourceSeq?: number };
       attachments?: unknown[];
+      relayFiles?: { path: string; sha256: string }[];
       activeBehavior?: "queue" | "steer" | "interrupt";
       modelId?: string;
       permissionMode?: PermissionMode;
+      target?: Pick<Launch, "providerId" | "modelId" | "reasoningEffort" | "permissionMode">;
       requestId?: string;
     },
     {
       accepted: true;
       modeApplied: "direct" | "queued" | "steered" | "interrupted";
       dispatchId: string;
+      segmentId?: string;
+      handoffId?: string;
+      deliveryState?: "pending" | "dispatching" | "delivered";
     }
   >;
   "task.stop": Method<
@@ -442,7 +501,7 @@ export interface RpcMethodMap {
   "handoff.cancel": Method<{ handoffId: string }, { cancelled: true }>;
   "handoff.get": Method<{ handoffId: string }, { handoff: Handoff }>;
   "terminal.open": Method<
-    TaskRef & { cols?: number; rows?: number },
+    (TaskRef | { cwd: string; envKey?: string }) & { cols?: number; rows?: number },
     { terminalId: string; buffer: string; envKey?: string }
   >;
   "terminal.write": Method<{ terminalId: string; data: string }, { ok: true }>;

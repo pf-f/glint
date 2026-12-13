@@ -55,3 +55,32 @@ test("interactive terminal keeps the selected venv and opens a separate PTY when
     await rm(work, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
+test("terminal opens for a selected folder before a task exists", async () => {
+  const work = await mkdtemp(path.join(os.tmpdir(), "glint-folder-pty-"));
+  const terms = createTerminals(
+    async () => { throw Error("A folder terminal must not look up a task"); },
+    async () => { throw Error("No custom environment selected"); },
+    () => {},
+  );
+  try {
+    const first = await terms.call("terminal.open", { cwd: work });
+    const second = await terms.call("terminal.open", { cwd: work });
+    assert.equal(first.terminalId, second.terminalId);
+    await terms.call("terminal.write", {
+      terminalId: first.terminalId,
+      data: process.platform === "win32"
+        ? "'folder-ready' | Set-Content -NoNewline -Path terminal-ready.txt\r"
+        : "printf folder-ready > terminal-ready.txt\n",
+    });
+    let answer = "";
+    for (let attempts = 0; attempts < 100 && !answer; attempts++) {
+      answer = await readFile(path.join(work, "terminal-ready.txt"), "utf8").catch(() => "");
+      if (!answer) await delay(50);
+    }
+    assert.equal(answer, "folder-ready");
+  } finally {
+    terms.close();
+    await rm(work, { recursive: true, force: true, maxRetries: 5 });
+  }
+});

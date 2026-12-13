@@ -3,12 +3,14 @@ import React, {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
 import { AlertCircle, X } from "lucide-react";
 
 import glintMark from "./assets/glint-mark.png";
+import { translatedError } from "./i18n/errors.js";
 export const isMac = /Mac/i.test(navigator.platform);
 export const modifierKey = isMac ? "⌘" : "Ctrl";
 export function shortcutLabel(key) {
@@ -97,21 +99,36 @@ export function IconButton({
   );
 }
 export function ErrorLine({ children }) {
+  const t = useT();
   return children ? (
     <div role="alert" className="error-line">
       <AlertCircle size={15} />
-      <span>{children}</span>
+      <span>{translatedError(children, t)}</span>
     </div>
   ) : null;
 }
 export function Modal({ title, children, close, wide = false }) {
   const ref = useRef(null),
+    previousFocus = useRef(typeof document !== "undefined" ? document.activeElement : null),
     id = useId();
   const t = useT();
+  // Disabling or replacing the focused action (for example after adoption)
+  // sends keyboard focus to body in Chromium. Keep Esc and Tab in the dialog.
+  useLayoutEffect(() => {
+    if (document.activeElement === document.body && ref.current &&
+        Array.from(document.querySelectorAll('[role="dialog"]')).at(-1) === ref.current)
+      ref.current.focus({ preventScroll: true });
+  });
   useEffect(() => {
-    const previous = document.activeElement;
-    ref.current?.focus();
-    return () => previous?.isConnected && previous.focus();
+    const previous = previousFocus.current, dialog = ref.current;
+    if (ref.current && !ref.current.contains(document.activeElement))
+      ref.current.focus();
+    return () => {
+      // An action may explicitly move focus to its destination before cleanup.
+      if ((document.activeElement === document.body || dialog?.contains(document.activeElement)) &&
+          previous?.isConnected && typeof previous.focus === "function")
+        previous.focus();
+    };
   }, []);
   return (
     <div
@@ -129,13 +146,14 @@ export function Modal({ title, children, close, wide = false }) {
         className={"modal " + (wide ? "wide" : "")}
         onKeyDown={(e) => {
           if (e.key === "Escape") {
+            if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
             e.stopPropagation();
             close();
           }
           if (e.key === "Tab") {
             const nodes = Array.from(
               ref.current.querySelectorAll(
-                'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]',
+                'a[href], summary, button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]',
               ),
             ).filter((node) => node.offsetParent);
             if (!nodes.length) {
@@ -246,6 +264,8 @@ export function statusName(s, t) {
       connected: t("已连接", "Connected"),
       disconnected: t("已断开", "Disconnected"),
       connecting: t("连接中", "Connecting"),
+      reconnecting: t("正在重连", "Reconnecting"),
+      needs_bootstrap: t("待部署或更新", "Setup or update required"),
       unknown: t("待验证", "Unverified"),
       needs_login: t("需登录", "Sign-in required"),
     }[s] ||

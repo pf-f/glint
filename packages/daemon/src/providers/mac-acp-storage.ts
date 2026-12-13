@@ -2,7 +2,7 @@ import { lstat, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { exec, fail } from "./common.ts";
-import { stdioRpc } from "./rpc.ts";
+import { callDuringStartup, startupMs, stdioRpc } from "./rpc.ts";
 import type { LinuxGuardContext } from "./linux-guard.ts";
 
 const unsupported = (message: string) => fail(message, "ERR_LOCK_UNSUPPORTED");
@@ -31,7 +31,8 @@ async function safeEntry(path: string, directory: boolean, optional: boolean): P
   }
 }
 
-export async function prepareAgyStorage(binary: string, cwd: string, sessionId?: string, geminiDir = join(homedir(), ".gemini")) {
+export async function prepareAgyStorage(binary: string, cwd: string, sessionId?: string, geminiDir = join(homedir(), ".gemini"), signal?: AbortSignal) {
+  if (signal?.aborted) throw fail("已停止。", "ERR_CANCELLED");
   const gemini = await realpath(geminiDir);
   const appDir = join(gemini, "antigravity-cli");
   if (await realpath(appDir) !== appDir) throw unsupported("Antigravity 的会话目录不是独立目录。");
@@ -52,16 +53,26 @@ export async function prepareAgyStorage(binary: string, cwd: string, sessionId?:
         "(allow file-write* " + sub(scratch) + ")",
         ...initialWrites.map(p => "(allow file-write* (require-all " + sub(p) + " (process-path " + JSON.stringify(executable) + ")))"),
       ].join("\n");
+      const env = {...process.env, TMPDIR:scratch} as NodeJS.ProcessEnv;
+      for (const key of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI"]) delete env[key];
       const rpc = stdioRpc("/usr/bin/sandbox-exec", ["-p", profile, executable, "acp", "--stdio",
         "--disable-telemetry", "--include-default-customizations=false", "--process-per-session",
         "--gemini-dir", gemini, "--log-file", join(scratch, "metadata.log")],
-        cwd, {...process.env, TMPDIR:scratch}, async () => { throw Error("Session metadata only"); }, () => {});
+        cwd, env, async () => { throw Error("Session metadata only"); }, () => {});
+      const deadline = performance.now() + startupMs;
+      const cancel = () => { void rpc.close().catch(() => {}); };
+      signal?.addEventListener("abort", cancel, { once:true });
       try {
-        const init = await rpc.call("initialize",{protocolVersion:1,clientCapabilities:{},clientInfo:{name:"glint",version:"1"}});
+        if (signal?.aborted) throw fail("已停止。", "ERR_CANCELLED");
+        const init = await callDuringStartup(rpc, deadline, "initialize",{protocolVersion:1,clientCapabilities:{},clientInfo:{name:"glint",version:"1"}});
         if (init.protocolVersion !== 1 || !/antigravity/i.test(init.agentInfo?.name || "") || !init.agentCapabilities?.loadSession)
           throw unsupported("当前 Antigravity 版本不支持受保护会话续接。");
-        id = (await rpc.call("session/new",{cwd,mcpServers:[]})).sessionId;
-      } finally { await rpc.close(); }
+        if (signal?.aborted) throw fail("已停止。", "ERR_CANCELLED");
+        id = (await callDuringStartup(rpc, deadline, "session/new",{cwd,mcpServers:[]})).sessionId;
+      } finally {
+        signal?.removeEventListener("abort", cancel);
+        await rpc.close();
+      }
     }
     if (!id || !uuid.test(id)) throw unsupported("Antigravity 未返回可验证的会话 ID。");
     const db = join(appDir,"conversations",id + ".db");
@@ -73,6 +84,7 @@ export async function prepareAgyStorage(binary: string, cwd: string, sessionId?:
     return {gemini, scratch, id, brain, files};
   } catch (e) {
     await rm(scratch, {recursive:true,force:true});
+    if (signal?.aborted) throw fail("已停止。", "ERR_CANCELLED");
     if ((e as NodeJS.ErrnoException).code === "ENOENT") throw unsupported("当前 Antigravity 版本未保存可单独保护的会话文件。");
     throw e;
   }

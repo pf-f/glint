@@ -22,6 +22,7 @@ export function memberTurns(store: ReturnType<typeof openStore>, m: Row, compact
   const events = store.all(
     `SELECT type,id,segmentId,json_extract(payload,'$.dispatchId') dispatchId,
        json_extract(payload,'$.outcome.kind') kind,json_extract(payload,'$.incomplete') incomplete,
+       CASE WHEN type='segment.failed' THEN json_extract(payload,'$.errorCode') END errorCode,
        json_extract(payload,'$.outcome.denied') denied,json_extract(payload,'$.outcome.toolFailure') toolFailure,
        CASE WHEN ?=0 AND type IN ('agent.message','parallel.manual_sealed') THEN json_extract(payload,'$.text') END text,
        CASE WHEN type='task.output_verified' THEN payload END artifact
@@ -55,6 +56,8 @@ export function memberTurns(store: ReturnType<typeof openStore>, m: Row, compact
         ? turn.incomplete ? "partial" : turn.outputEventId ? "reply" : "unknown"
         : e.type === "segment.status_uncertain" ? "unknown" : e.type.slice("segment.".length));
       turn.terminal = true;
+      if (typeof e.errorCode === "string" && /^ERR_[A-Z0-9_]+$/.test(e.errorCode))
+        turn.errorCode = e.errorCode;
       turn.denied = !!e.denied;
       turn.toolFailure = !!e.toolFailure;
     }

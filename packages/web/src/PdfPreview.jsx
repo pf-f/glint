@@ -5,6 +5,7 @@ import {
   getDocument,
   GlobalWorkerOptions,
   PDFDataRangeTransport,
+  PDFWorker,
 } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { ErrorLine, IconButton, errText, rpc, useT } from "./shared";
@@ -21,8 +22,17 @@ export default function PdfPreview({ host, taskId, file, zoom, setZoom }) {
     [width, setWidth] = useState(0),
     [error, setError] = useState("");
   useEffect(() => {
-    let active = true,
-      loading;
+    let active = true, settled = false, worker, loading;
+    function close() {
+      if (!active) return;
+      active = false;
+      // PDF.js may throw in the worker if its Terminate message races an
+      // unfinished range request. The worker belongs to this preview alone.
+      // During loading cancel it directly. Once open, release page resources
+      // through the document API before retiring the worker.
+      if (settled) void loading.destroy().catch(() => {}).finally(() => worker.destroy());
+      else worker?.destroy();
+    }
     setError("");
     setPdf(null);
     const read = async (offset, length) => {
@@ -56,13 +66,18 @@ export default function PdfPreview({ host, taskId, file, zoom, setZoom }) {
           } catch (e) {
             if (active) {
               setError(errText(e));
-              loading?.destroy().catch(() => {});
+              close();
             }
           }
         }
       }
       const transport = new RangeTransport(file.size, initial);
+      worker = new PDFWorker();
+      await worker.promise;
+      if (!active) return;
       loading = getDocument({
+        worker,
+        disableWorkerRendering: true,
         range: transport,
         rangeChunkSize: chunkSize,
         disableStream: true,
@@ -72,16 +87,17 @@ export default function PdfPreview({ host, taskId, file, zoom, setZoom }) {
         isEvalSupported: false,
       });
       const document = await loading.promise;
+      settled = true;
       if (active) {
         setPage((p) => Math.min(p, document.numPages));
         setPdf(document);
       }
     }
-    open().catch((e) => active && setError(errText(e)));
-    return () => {
-      active = false;
-      loading?.destroy().catch(() => {});
-    };
+    open().catch((e) => {
+      if (active) setError(errText(e));
+      close();
+    });
+    return close;
   }, [host, taskId, file.path, file.size, file.mtimeMs]);
   useEffect(() => {
     const element = viewport.current;
@@ -89,10 +105,15 @@ export default function PdfPreview({ host, taskId, file, zoom, setZoom }) {
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
+  const prevRenderKey = useRef("");
   useEffect(() => {
-    if (!pdf || !width) return;
+    if (!pdf || pdf.loadingTask.destroyed || !width) return;
     let active = true,
-      render;
+      render,
+      timer;
+    const structuralKey = `${page}:${width}:${file.mtimeMs}`;
+    const zoomOnly = prevRenderKey.current === structuralKey;
+    prevRenderKey.current = structuralKey;
     async function paint() {
       const selected = await pdf.getPage(page);
       if (!active) return;
@@ -123,12 +144,15 @@ export default function PdfPreview({ host, taskId, file, zoom, setZoom }) {
       visible.getContext("2d").drawImage(staging, 0, 0);
       visible.dataset.page = String(page);
     }
-    paint().catch((e) => active && setError(errText(e)));
+    const runPaint = () => paint().catch((e) => active && setError(errText(e)));
+    if (zoomOnly) timer = setTimeout(runPaint, 75);
+    else void runPaint();
     return () => {
       active = false;
+      clearTimeout(timer);
       render?.cancel();
     };
-  }, [pdf, page, width, zoom]);
+  }, [pdf, page, width, zoom, file.mtimeMs]);
   return (
     <div className="pdf-view">
       <div className="paginate">

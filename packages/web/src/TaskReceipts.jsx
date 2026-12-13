@@ -102,7 +102,14 @@ export function TaskReceipts({ host, detail, readOnly, reload, recoverDraft }) {
     ["completed", "failed", "interrupted", "status_uncertain"].includes(
       segment.status,
     );
-  if (!queue.length && !outcome && !recoverable) return null;
+  if (!queue.length && !(outcome && terminal) && !recoverable) {
+    return (
+      <div className="pane-empty">
+        <MessageSquare size={22} />
+        <p>{t("暂无排队草稿、交接回执或待核验产物。", "No queued drafts, receipts, or verifiable outputs yet.")}</p>
+      </div>
+    );
+  }
   return (
     <div className="task-receipts">
       {outcome && terminal && (

@@ -582,7 +582,7 @@ run: try {
   assert.equal(adopted.turnIndex, 1);
   assert.match(adopted.materialDigest, /^[a-f0-9]{64}$/);
   assert.ok(db.prepare("SELECT id FROM events WHERE id=? AND type='agent.message'").get(adopted.sourceEventId));
-  const quoted = `${originalDraft}\n\nAdopted response · ${sourceAgent} · ${adopted.modelId} · Round 1 · Material ${adopted.materialDigest.slice(0,12)} · Source ${adopted.sourceEventId}\n${adopted.text}`;
+  const quoted = `${originalDraft}\n\n${adopted.text}\n— Adopted response · ${sourceAgent} · ${adopted.modelId} · Round 1 · Material ${adopted.materialDigest.slice(0,12)} · Source ${adopted.sourceEventId}`;
   await expect(editor).toHaveValue(quoted);
   await expect(editor).toBeFocused();
   await editor.fill(quoted + "!");
@@ -601,7 +601,7 @@ run: try {
   checks.push(
     "Quoting an adopted excerpt appended its exact text, assistant and model to the original task's editable draft; an existing attachment survived task navigation and no delivery or provider call occurred",
   );
-  await button("Review together").click();
+  await button("Request a second opinion").click();
   await dialog()
     .getByRole("textbox", { name: "Shared instructions" })
     .fill("User-supervised review");
@@ -622,7 +622,7 @@ run: try {
   checks.push(
     "Write groups stopped at two members; a review group reduced to one Google reviewer, remained awaiting manual input after confirmation, and recorded zero Google calls",
   );
-  await button("Review together").click();
+  await button("Request a second opinion").click();
   await dialog().getByRole("textbox", {name:"Shared instructions"}).fill("Review once");
   await removeMember.last().click();
   await agents.first().selectOption("codex");

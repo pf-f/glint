@@ -291,8 +291,12 @@ export function openStore(
       result = fn();
       db.exec("COMMIT");
     } catch (error) {
-      db.exec("ROLLBACK");
       pending = undefined;
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* SQLite may have already rolled back on IO/constraint/full errors. */
+      }
       throw error;
     }
     const committed = pending;

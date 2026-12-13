@@ -1,12 +1,13 @@
 // Bind a user's pending choice to the actual execution host and the segment they saw.
-export function modelTarget(task, segment, modelId, reasoningEffort) {
+export function modelTarget(task, segment, modelId, reasoningEffort, providerId = segment.providerId, permissionMode) {
   return { hostId: task.hostId, taskId: task.id, segmentId: segment.id,
-    cwd: task.cwd, providerId: segment.providerId, modelId, reasoningEffort };
+    cwd: task.cwd, sourceProviderId: segment.providerId, providerId, modelId, reasoningEffort, permissionMode };
 }
 
 export function isCurrentTarget(choice, task, segment) {
   return !!task && !!segment && choice.taskId === task.id && choice.segmentId === segment.id &&
-    choice.hostId === task.hostId && choice.cwd === task.cwd && choice.providerId === segment.providerId;
+    choice.hostId === task.hostId && choice.cwd === task.cwd &&
+    (choice.sourceProviderId || choice.providerId) === segment.providerId;
 }
 
 // Handoffs and quick picks both recall the last successfully used level in this workspace.

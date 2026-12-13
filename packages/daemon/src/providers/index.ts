@@ -21,6 +21,9 @@ import { groupPersistedCodexThread, inspectNative, readCodexSection } from "./na
 import type { GroupMode, NativeGroup } from "./native-groups.ts";
 import { CodexGroupingQueue } from "./native-group-queue.ts";
 import { session } from "./session.ts";
+import { nativeError } from "./rpc.ts";
+import { antigravityQuota, cachedQuota } from "./quota.ts";
+import type { QuotaSnapshot } from "../../../protocol/src/rpc-methods.ts";
 import { officialFreeModels } from "./free.ts";
 import {
   codexEnvironment,
@@ -61,21 +64,45 @@ async function removeBusyCatalogDirectory(cwd: string) {
 }
 
 async function antigravityCatalog(path: string, cwd: string) {
-  const call = executableInvocation(path, ["models"], process.env);
-  const {stdout} = await exec(call.binary, call.args, {cwd, env:call.env, timeout:30000, maxBuffer:1024 * 1024});
+  const env = { ...process.env };
+  for (const key of ["GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI"])
+    delete env[key];
+  const call = executableInvocation(path, ["models"], env);
+  // A cold CLI may briefly report a missing login or time out fetching models.
+  // Only retry this read-only query. A task is never resent here.
+  async function list(retry: boolean): Promise<string> {
+    try {
+      return (await exec(call.binary, call.args, { cwd, env: call.env, timeout: 40000, maxBuffer: 1024 * 1024 })).stdout;
+    } catch (error) {
+      const { stderr, killed } = error as Dict;
+      const problem = nativeError(killed ? "timeout" : String(stderr || "").replace(/Fetching available models\.*/gi, ""));
+      if (retry && (problem.code === "ERR_PROVIDER_AUTH_REQUIRED" || problem.code === "ERR_PROVIDER_NETWORK")) {
+        await delay(450);
+        return list(false);
+      }
+      throw fail(problem.message, problem.code);
+    }
+  }
+  const stdout = await list(true);
   const offeredModels: Dict[] = stdout.split(/\r?\n/).flatMap(line => {
-    const match = /^(gemini-[a-zA-Z0-9._-]+)\t(.+)$/.exec(line.trim());
+    const match = /^([a-zA-Z0-9][a-zA-Z0-9._:/-]*)\t(.+)$/.exec(line.trim());
     return match ? [{id:match[1], label:match[2], source:"native", isDefault:false}] : [];
   });
-  if (!offeredModels.length) throw fail("Antigravity 未返回可用的 Gemini 模型。", "ERR_MODEL_UNAVAILABLE");
-  return {offeredModels, billingRoute:"native_acp_gemini", close:async () => {}};
+  if (!offeredModels.length) throw fail("Antigravity did not return any available models.", "ERR_MODEL_UNAVAILABLE");
+  const usage = executableInvocation(path, ["usage", "--json"], env);
+  const quota = await exec(usage.binary, usage.args, { cwd, env: usage.env, timeout: 12000, maxBuffer: 1024 * 1024 })
+    .then(({ stdout }) => antigravityQuota(JSON.parse(stdout)))
+    .catch(() => undefined);
+  return { offeredModels, authState: "ready", quota,
+    billingRoute: "native_acp_gemini", close: async () => {} };
 }
 
 export { guardCommand };
-export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
+export function createAdapters({ dataDir, groupMode, onGroupingChanged, onCatalogChanged }: {
   dataDir: string;
   groupMode?: () => GroupMode;
   onGroupingChanged?: (taskId: string) => void;
+  onCatalogChanged?: (providerId: Provider) => void;
 }) {
   const profiles = createProfiles(dataDir);
   const inspected = environmentInspector(dataDir, inspectEnv);
@@ -85,10 +112,8 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
     if (!found) throw fail("执行机未安装 Codex。", "ERR_PROVIDER_NOT_INSTALLED");
     await groupPersistedCodexThread(found.path, job.threadId, job.cwd, job.group, dataDir, job.scope);
   }, onGroupingChanged);
-  const state = new Map<
-    string,
-    { authState: string; authCheckedAt: string; billingRoute?: string }
-  >();
+  type AuthState = { authState: string; authCheckedAt: string; billingRoute?: string } & Partial<QuotaSnapshot>;
+  const state = new Map<Provider, AuthState>();
   type Catalog = {
     schema: number;
     at: number;
@@ -98,7 +123,8 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
   };
   const listings = new Map<Provider, Catalog>();
   const summaries = new Map<Provider, Dict>();
-  const pendingModels = new Map<Provider, Promise<Dict[]>>();
+  type ModelRead = { models: Dict[]; refreshed: boolean };
+  const pendingModels = new Map<Provider, Promise<ModelRead>>();
   const pendingSummaries = new Map<Provider, Promise<Dict>>();
   const errors = new Map<Provider, string>();
   const ttl = 60_000;
@@ -108,7 +134,8 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
     const info = await stat(path);
     const signature: unknown[] = [await realpath(path), info.size, info.mtimeMs];
     // Old cached account checks belonged to Glint's retired private profile.
-    if (id === "codex") signature.push("personal", await codexEnvironment());
+    if (id === "codex") signature.push("personal", await codexEnvironment(), "turn-options-v1");
+    if (id === "antigravity") signature.push("native-catalog-all-models");
     return JSON.stringify(signature);
   }
   async function cached(id: Provider) {
@@ -152,7 +179,17 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
             models: row.models,
             path: row.path,
           });
-          if (row.summary && !summaries.has(id)) summaries.set(id, row.summary);
+          if (row.summary && !summaries.has(id)) {
+            const { quotaWindows, quotaCheckedAt, remainingQuota, ...discovery } = row.summary;
+            summaries.set(id, discovery);
+          }
+          if (!state.has(id) && ["ready", "needs_login"].includes(row.summary?.authState) &&
+              Number.isFinite(Date.parse(row.summary.authCheckedAt))) {
+            const { authState, authCheckedAt, billingRoute } = row.summary;
+            state.set(id, { authState, authCheckedAt, billingRoute,
+              ...(id === "opencode" ? {} : cachedQuota(row.summary)),
+            });
+          }
         }
       } catch {}
     }
@@ -218,7 +255,7 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
       checkedAt: binaryCheckedAt,
       binaryCheckedAt,
       ...(b && !version ? { scanIssue: "version_unavailable" } : {}),
-      ...(b ? state.get(p) ?? priorAuth : {}),
+      ...(b ? priorAuth : {}),
       capabilities: {
         steer: p === "codex",
         interrupt: true,
@@ -255,6 +292,20 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
     pendingSummaries.set(p, work);
     return work;
   }
+  async function persistCatalog(id: Provider, row: Catalog, generation: number | undefined) {
+    const discovered = await summary(id);
+    const auth = state.get(id);
+    await mkdir(cacheDir, { recursive: true, mode: 0o700 });
+    const temp = join(cacheDir, randomUUID() + ".tmp");
+    try {
+      await writeFile(temp, JSON.stringify({ id, ...row, summary: { ...discovered, ...auth } }),
+        { flag: "wx", mode: 0o600 });
+      if (generation === generations.get(id) && listings.get(id) === row && state.get(id) === auth)
+        await rename(temp, join(cacheDir, id + ".json"));
+    } finally {
+      await rm(temp, { force: true });
+    }
+  }
   async function inspectModels(
     id: Provider,
     force: boolean,
@@ -276,7 +327,7 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
       !errors.has(id) &&
       Date.now() - previous.at < ttl
     )
-      return previous.models;
+      return { models: previous.models, refreshed: false };
     const cwd = await mkdtemp(join(tmpdir(), "glint-provider-doctor-"));
     try {
       // The official catalog command does not create an Antigravity conversation.
@@ -284,7 +335,7 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
       const s = id === "antigravity"
         ? await antigravityCatalog(b.path, cwd)
         : await session(id === "opencode" ? cwd : dataDir,
-            { providerId:id, cwd:await realpath(cwd), binaryPath:b.path }, {}, true);
+            { providerId:id, cwd:await realpath(cwd), binaryPath:b.path, checkQuota: !!onCatalogChanged }, {}, true);
       try {
         const list = s.offeredModels;
         if (generation !== generations.get(id))
@@ -298,37 +349,27 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
         };
         listings.set(id, row);
         errors.delete(id);
-        const auth = {
-          authState: id === "codex" ? "ready" : "unknown",
-          authCheckedAt: new Date(row.at).toISOString(),
-          billingRoute: s.billingRoute,
-        };
-        state.set(id, auth);
-        const discovered = { ...await summary(id), ...auth };
-        await mkdir(cacheDir, { recursive: true, mode: 0o700 });
-        const temp = join(cacheDir, randomUUID() + ".tmp");
-        await writeFile(
-          temp,
-          JSON.stringify({ id, ...row, summary: discovered }),
-          { flag: "wx", mode: 0o600 },
-        );
-        if (generation === generations.get(id))
-          await rename(temp, join(cacheDir, id + ".json"));
-        else await rm(temp, { force: true });
-        return list;
+        const discoveredAuth = "authState" in s ? String(s.authState) : "ready";
+        if (discoveredAuth === "ready" || !state.has(id)) {
+          state.set(id, {
+            authState: discoveredAuth,
+            authCheckedAt: new Date(row.at).toISOString(),
+            billingRoute: s.billingRoute,
+            ...s.quota,
+          });
+        }
+        await persistCatalog(id, row, generation);
+        return { models: list, refreshed: true };
       } finally {
         await s.close();
       }
     } catch (e) {
       const err = e as Dict;
-      if (generation === generations.get(id))
-        state.set(id, {
-          authState:
-            err.code === "ERR_PROVIDER_AUTH_REQUIRED"
-              ? "needs_login"
-              : "unknown",
-          authCheckedAt: new Date().toISOString(),
-        });
+      if (generation === generations.get(id) && err.code === "ERR_PROVIDER_AUTH_REQUIRED") {
+        state.set(id, { authState: "needs_login", authCheckedAt: new Date().toISOString() });
+        if (previous && listings.get(id) === previous)
+          await persistCatalog(id, previous, generation).catch(() => {});
+      }
       throw e;
     } finally {
       try {
@@ -342,21 +383,42 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
       }
     }
   }
-  function models(id: Provider, force = false) {
-    const pending = pendingModels.get(id);
-    if (pending) return pending;
+  async function models(id: Provider, force = false): Promise<Dict[]> {
     const generation = generations.get(id);
+    const pending = pendingModels.get(id);
+    if (pending) {
+      const result = await pending;
+      if (generation !== generations.get(id))
+        throw fail("助理路径已改变，请重新诊断。", "ERR_LAUNCH_CHANGED");
+      // A concurrent display request may finish from cache. It cannot
+      // satisfy a manual refresh. Concurrent refreshes still share one probe.
+      if (force && !result.refreshed) return models(id, true);
+      return result.models;
+    }
+    let notify = false;
     const work = inspectModels(id, force, generation)
+      .then(result => {
+        notify = result.refreshed;
+        return result;
+      })
       .catch((e) => {
-        if (generation === generations.get(id))
-          errors.set(id, e.code || "ERR_PROVIDER_DIAGNOSIS");
+        if (generation === generations.get(id)) {
+          const code = e.code || "ERR_PROVIDER_DIAGNOSIS";
+          notify = errors.get(id) !== code;
+          errors.set(id, code);
+        }
         throw e;
       })
       .finally(() => {
-        if (pendingModels.get(id) === work) pendingModels.delete(id);
+        if (pendingModels.get(id) === work) {
+          pendingModels.delete(id);
+          // The UI reads the catalogue on this event. Notify only after
+          // its final state replaces "checking", including on failure.
+          if (notify) onCatalogChanged?.(id);
+        }
       });
     pendingModels.set(id, work);
-    return work;
+    return (await work).models;
   }
   async function resolveLaunch(params: Dict) {
     const id = checkProvider(params.providerId);
@@ -562,7 +624,26 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
     }
     const nativeGroup: NativeGroup | undefined = launch.providerId === "codex" && groupMode && params.taskId && params.nativeWorkspace && !params.vendorSessionId && !params.capabilityProbe
       ? { ...params.nativeWorkspace, mode: params.nativeWorkspace.isScratch ? "glint" : groupMode() } : undefined;
-    const s = await session(dataDir, { ...params, ...launch, nativeGroup }, hooks);
+    const generation = generations.get(launch.providerId);
+    async function rememberAuth(authState: "ready" | "needs_login", billingRoute?: string, quota?: QuotaSnapshot) {
+      const id = launch.providerId;
+      if (generation !== generations.get(id)) return;
+      const row = await cached(id);
+      if (generation !== generations.get(id)) return;
+      state.set(id, {
+        ...(authState === "ready" ? state.get(id) : undefined),
+        ...(quota && quota.quotaCheckedAt > (state.get(id)?.quotaCheckedAt ?? "") ? quota : {}),
+        authState,
+        authCheckedAt: new Date().toISOString(),
+        billingRoute,
+      });
+      if (row) await persistCatalog(id, row, generation).catch(() => {});
+      onCatalogChanged?.(id);
+    }
+    const s = await session(dataDir, { ...params, ...launch, nativeGroup }, hooks).catch(async error => {
+      if (error?.code === "ERR_PROVIDER_AUTH_REQUIRED") await rememberAuth("needs_login");
+      throw error;
+    });
     if (nativeGroup && s.vendorSessionId && s.groupingScope) {
       grouping.remember({
         taskId: params.taskId, threadId: s.vendorSessionId,
@@ -573,14 +654,10 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
       vendorSessionId: s.vendorSessionId,
       modelId: s.modelId,
       loadSession: s.loadSession,
+      verifiedIdle: s.verifiedIdle,
       send: async (...a: Parameters<typeof s.send>) => {
         const r = await s.send(...a).finally(() => { if (nativeGroup) grouping.ready(s.vendorSessionId); });
-        if (r.status === "completed")
-          state.set(launch.providerId, {
-            authState: "ready",
-            billingRoute: s.billingRoute,
-            authCheckedAt: new Date().toISOString(),
-          });
+        if (r.status === "completed") void rememberAuth("ready", s.billingRoute, s.quota).catch(() => {});
         return r;
       },
       steer: s.steer,
@@ -640,14 +717,21 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
     }
     if (method === "provider.listModels") {
       const id = checkProvider(p.providerId);
+      // A display request may use a fingerprint-matched previous catalogue.
+      // All launch, diagnostic and pricing checks keep their normal gates.
+      if (p.preferCached && !p.forceRefresh && !p.cachedOnly && !p.checkTaskSession) {
+        const existing = await cached(id);
+        if (existing?.models.length && state.get(id)?.authState !== "needs_login") {
+          if (Date.now() - existing.at >= ttl && !errors.has(id))
+            void models(id).catch(() => {});
+          return { models: existing.models, ...status(id, existing) };
+        }
+      }
       if (!p.cachedOnly) await models(id, !!p.forceRefresh);
       const row = await cached(id);
       return {
         models: row?.models ?? [],
         ...status(id, row),
-        sourceNote: p.cachedOnly
-          ? "执行机缓存的模型清单，发送前仍会核验。"
-          : "来自这台执行机的官方模型列表。OpenCode 仅列当前已核实免费的模型。",
       };
     }
     if (
@@ -686,6 +770,13 @@ export function createAdapters({ dataDir, groupMode, onGroupingChanged }: {
   }
   return {
     call,
+    async warmCatalogs() {
+      await Promise.all(providers.map(cached));
+      await Promise.all(providers.map(async (id, index) => {
+        await delay(index * 1200 + 200, undefined, { ref: false });
+        await models(id).catch(() => {});
+      }));
+    },
     startGrouping: () => grouping.start(),
     stopGrouping: () => grouping.stop(),
     groupingStatus: (taskId: string) => grouping.status(taskId),

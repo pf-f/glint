@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Bot, RefreshCw } from "lucide-react";
 import { CodexGroupingSetting } from "./CodexGrouping";
 import { ErrorLine, errText, providerName, rpc, statusName, useResource, useT } from "./shared";
@@ -43,7 +43,7 @@ function ProviderCard({ host, hostLabel, provider: p, language, active, run, rel
   const billing = {
     official_free_only: t("仅官方免费", "Official free models only"),
     native_chatgpt: "ChatGPT",
-    native_acp_gemini: "Gemini",
+    native_acp_gemini: "Antigravity",
     unknown: t("计费路径待核", "Billing route unverified"),
   };
   const refreshCatalog = () => run(id + "-catalog", async () => {
@@ -83,12 +83,11 @@ function ProviderCard({ host, hostLabel, provider: p, language, active, run, rel
       <button disabled={!!active || !p.installed} onClick={refreshCatalog}>
         {active === id + "-catalog" ? t("正在刷新模型…", "Refreshing models…") : t("刷新模型列表", "Refresh host model catalog")}
       </button>{" "}
-      <button disabled={!p.installed} aria-expanded={login} onClick={() => setLogin(!login)}>{t(`登录 ${providerName(id)}`, `Sign in to ${providerName(id)}`)}</button>
-      {login && <SignIn {...{ host, hostLabel, id, run, refreshCatalog }} busy={!!active} />}
+      {p.installed && p.authState === "needs_login" && <button disabled={!!active} aria-expanded={login} onClick={() => setLogin(!login)}>{t(`登录 ${providerName(id)}`, `Sign in to ${providerName(id)}`)}</button>}
+      {login && p.authState === "needs_login" && <SignIn {...{ host, hostLabel, id, run, refreshCatalog }} busy={!!active} />}
       {catalog && <div className="settings-result">
         <p role="status">{t(`目录已检查，共 ${catalog.models.length} 个模型`, `Catalog checked · ${catalog.models.length} models`)}
           {catalog.checkedAt && " · " + formatTime(catalog.checkedAt, language)}</p>
-        <small>{catalog.sourceNote}</small>
         <pre>{catalog.models.map((m) => {
           const priceTime = id === "opencode" && m.verifiedFree && formatTime(m.priceCheckedAt, language);
           return (m.label || m.id) + (priceTime ? " · " + t("官方零价核对 ", "Zero price checked ") + priceTime : "");
@@ -102,6 +101,9 @@ export default function ProviderSettings({ host, hostLabel, language, onReload }
   const t = useT();
   const [tick, setTick] = useState(0);
   const listed = useResource(host, "provider.list", {}, tick);
+  useEffect(() => window.glint?.onEvent(({ hostId, method }) => {
+    if (hostId === host && method === "provider.catalogChanged") setTick(value => value + 1);
+  }), [host]);
   const [scan, setScan] = useState(null);
   const [error, setError] = useState("");
   const [active, setActive] = useState("");

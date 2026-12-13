@@ -134,8 +134,16 @@ export function createCollaborationProbe(
         if (stage === "pricing") return receipt("unknown", stage, "无法确认官方零价模型。", code);
         if (stage === "isolation") return receipt("blocked", stage, "当前文件卷未通过系统目录保护检查。", code);
         if (stage === "account") return receipt("unknown", stage, "请检查登录状态和模型是否可用。", code);
+        if (code === "ERR_WINDOWS_CODEX_ACCESS") {
+          const detail = error.windowsAccessTarget === "installation" ? "安装标识文件"
+            : error.windowsAccessTarget === "writer" ? "会话写入锁" : undefined;
+          return receipt("blocked", stage, "Windows 目录保护下 Codex 启动被拒绝访问（系统错误 5）。" +
+            (detail ? "官方客户端报错涉及" + detail + "，未修改访问权限。" : "请核对官方客户端版本和配置目录。"), code);
+        }
+        if (code === "ERR_WINDOWS_OPENCODE_LOCAL")
+          return receipt("blocked", stage, "Windows 隔离会话无法连接 OpenCode 本机服务。请检查当前代理与系统兼容性后复测。", code);
         if (code === "ERR_PROVIDER_NETWORK" && stage === "session")
-          return receipt("blocked",stage,"官方命令行工具无法连接自己的会话服务。请检查当前代理与隔离组合后复测。",code);
+          return receipt("blocked", stage, "建立会话时无法连接助理服务。请检查网络与代理后复测。", code);
         return receipt("blocked", stage, "助理启动或空会话检查失败，可重新检测。", code);
       } finally { await rm(fixture,{recursive:true,force:true,maxRetries:3}); }
     }

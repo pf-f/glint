@@ -407,6 +407,11 @@ try {
       "tasks/branches.ts",
       "providers/index.ts",
       "providers/session.ts",
+      "providers/session-codex.ts",
+      "providers/session-acp.ts",
+      "providers/session-antigravity.ts",
+      "providers/session-opencode.ts",
+      "providers/session-models.ts",
     ]) {
       rec.productModuleSha256[rel] = sha(
         await readFile(join("packages/daemon/src", rel)),

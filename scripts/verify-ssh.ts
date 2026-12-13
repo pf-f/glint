@@ -183,6 +183,13 @@ try {
   report.checks.push(
     "consented scp installation, checksums, loopback JSON-RPC through a shared OpenSSH master",
   );
+  const sample = Buffer.from(("item,value\nssh," + randomUUID() + "\n").repeat(8000));
+  const { uploadId, reference } = await gateway.forward(hostId, "attachment.upload", {
+    action: "begin", name: "远程样本.csv", size: sample.length,
+  });
+  const chunk = 256 * 1024;
+  const firstPart = { action: "chunk", uploadId, offset: 0, base64: sample.subarray(0, chunk).toString("base64") };
+  await gateway.forward(hostId, "attachment.upload", firstPart);
   const childPids = (
     await exec("ps", ["-axo", "pid=,ppid=,command="])
   ).stdout.split("\n");
@@ -208,6 +215,14 @@ try {
   report.checks.push(
     "killed only test tunnel, automatic reconnection preserved the same remote process",
   );
+  await gateway.forward(hostId, "attachment.upload", firstPart);
+  await gateway.forward(hostId, "attachment.upload", {
+    action: "chunk", uploadId, offset: chunk, base64: sample.subarray(chunk).toString("base64"),
+  });
+  assert.equal((await gateway.forward(hostId, "attachment.upload", { action: "finish", uploadId })).reference, reference);
+  assert.equal(sha(await readFile(path.join(remote, "uploads", uploadId, "content"))), sha(sample));
+  assert.deepEqual((await gateway.forward(hostId, "attachment.upload", { action: "retain", references: [reference] })).missing, []);
+  report.checks.push("resumed two-part upload on the same Host after tunnel interruption, including a duplicate chunk and byte verification");
   await gateway.call("host.disconnect", params);
   await gateway.call("host.connect", params);
   assert.equal(

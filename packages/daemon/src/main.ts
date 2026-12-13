@@ -28,6 +28,7 @@ import { createAdapters } from "./providers/index";
 import type { TaskAdapter } from "../../protocol/src/tasks";
 import { createRemote } from "./remote";
 import { createFiles } from "./files";
+import { createAttachmentUploads } from "./attachment-upload";
 import { createTerminals } from "./terminal";
 
 import { hostLog } from "./host-log";
@@ -184,11 +185,13 @@ async function run() {
     dataDir: data,
     groupMode: () => settings.nativeGrouping === "glint" ? "glint" : "project",
     onGroupingChanged: (taskId) => notify("local", "task.groupingChanged", {taskId}),
+    onCatalogChanged: (providerId) => notify("local", "provider.catalogChanged", { providerId }),
   });
   const files = createFiles(data, async (id) => {
-    const { task } = await tasks.call("task.open", { taskId: id, limit: 1 }) as any;
-    return { cwd: task.cwd, projectCwd: task.projectCwd ?? task.cwd };
+    const loc = tasks.taskLocation(id);
+    return { cwd: loc.cwd, projectCwd: loc.projectCwd };
   });
+  const uploads = createAttachmentUploads(data);
   const review = createTurnReview(data);
   const tasks = createTaskService({
     parallel: {
@@ -200,6 +203,8 @@ async function run() {
       enabled: () => settings.parallelEnabled !== false,
     },
     inspectNativeSession: adapters.inspectNativeSession,
+    resolveAttachments: uploads.read,
+    attachmentDataDir: data,
     captureReview: review.capture,
     discardReview: review.discard,
     canArchiveTask: (id: string): boolean => !terms.hasTask(id),
@@ -224,11 +229,18 @@ async function run() {
         (f: any) => f.path,
       ),
   });
-  if (!tasks.isReplay) await adapters.startGrouping();
+  if (!tasks.isReplay) {
+    await adapters.startGrouping();
+    void adapters.warmCatalogs().catch(() => {});
+  }
   const terms = createTerminals(
-    (id) => tasks.call("task.open", { taskId: id, limit: 1 }),
+    async (id) => {
+      const loc = tasks.taskLocation(id);
+      return { task: loc, segments: [{ envKey: loc.envKey }] };
+    },
     (p) => adapters.call("env.inspect", p),
     (m, p) => notify("local", m, p),
+    (cwd) => tasks.checkTerminal(undefined, cwd),
   );
   const remote = createRemote(data, runtime, (h, m, p) => {
     if (m === "gateway.event") {
@@ -242,20 +254,25 @@ async function run() {
     if (stopping) return;
     stopping = true;
     hostLog(data, "stopping");
-    await remote.close();
-    terms.close();
-    await tasks.shutdown();
-    await adapters.stopGrouping();
-    for (const c of clients) c.terminate();
-    server.close();
-    await rm(infoFile, { force: true });
-    await rm(keyFile, { force: true });
-    owner.close();
-    process.exit(0);
+    try {
+      await remote.close().catch(() => {});
+      try { terms.close(); } catch {}
+      try { uploads.close?.(); } catch {}
+      await tasks.shutdown().catch(() => {});
+      await adapters.stopGrouping().catch(() => {});
+      await saving;
+      for (const c of clients) {
+        try { c.terminate(); } catch {}
+      }
+      try { server.close(); } catch {}
+    } finally {
+      await rm(infoFile, { force: true }).catch(() => {});
+      await rm(keyFile, { force: true }).catch(() => {});
+      try { owner.close(); } catch {}
+      process.exit(0);
+    }
   }
-  const media = createMediaStream(token, async (id) =>
-    String((await tasks.call("task.open", { taskId: id, limit: 1 })).task.cwd),
-  );
+  const media = createMediaStream(token, async (id) => tasks.taskLocation(id).cwd);
   const server = createServer((req, res) => {
     void media.serve(req, res, httpPort).catch(() => res.destroy());
   });
@@ -339,7 +356,12 @@ async function run() {
         return { hosts: [{ id: "local", label: "Glint Demo", status: "connected", latencyMs: 0 }] };
       return remote.call(method, p);
     }
-    if (method === "settings.get") return { settings };
+    if (method === "settings.get") {
+      // RPC frames can run concurrently. Read only after previously accepted
+      // updates have finished their atomic file replacement.
+      await saving;
+      return { settings };
+    }
     if (method === "settings.update")
       return saveSettings(p.values ?? p.settings ?? {});
     if (method === "fs.getProtectedPaths" || method === "fs.setProtectedPaths")
@@ -361,13 +383,11 @@ async function run() {
         ["pdf", "image"].includes(r.kind) &&
         p.taskId
       ) {
-        const task = (
-          await tasks.call("task.open", { taskId: p.taskId, limit: 1 })
-        ).task;
+        const loc = tasks.taskLocation(p.taskId);
         r.rawUrl = media.url(
           httpPort,
           p.taskId,
-          task.cwd,
+          loc.cwd,
           r.path,
           r.size,
           r.mtimeMs,
@@ -375,8 +395,9 @@ async function run() {
       }
       return r;
     }
+    if (method === "attachment.upload") return uploads.call(p);
     if (method.startsWith("terminal.")) {
-      if(method==="terminal.open") tasks.checkTerminal(p.taskId);
+      if (method === "terminal.open" && p.taskId) tasks.checkTerminal(p.taskId);
       return terms.call(method, p);
     }
     if (method === "provider.listModels" && p.checkTaskSession === true && !p.cachedOnly && p.cwd) {
@@ -529,7 +550,10 @@ async function run() {
   );
   await rename(infoFile + ".tmp", infoFile);
   hostLog(data, "started");
-  if (!remoteOnly && !tasks.isReplay) void remote.restore().catch(() => {});
+  if (!tasks.isReplay) {
+    void tasks.recoverInterruptedBranches().catch(() => {});
+    if (!remoteOnly) void remote.restore().catch(() => {});
+  }
   process.once("SIGTERM", () => void shutdown());
   process.once("SIGINT", () => void shutdown());
 }

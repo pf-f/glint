@@ -25,7 +25,11 @@ async function check(taskId:string) {
   return {detail,segment};
 }
 try {
-  const {task}=await svc.call("task.create",{cwd,title:"Glint 官方双向续接验收",providerId:"codex",modelId:"gpt-5.6-luna",permissionMode:"read_only",
+  const { models } = await adapter.call("provider.listModels", { providerId: "codex" }) as { models: Array<{ id:string; isDefault?:boolean }> };
+  const modelId = (models.find(m => m.isDefault) || models[0])?.id;
+  assert.ok(modelId, "No Codex model available for a live task");
+  receipt.modelId = modelId;
+  const {task}=await svc.call("task.create",{cwd,title:"Glint 官方双向续接验收",providerId:"codex",modelId,permissionMode:"read_only",
     initialPrompt:"For this chat only, keep this first token: "+first+". Reply with that token only. Do not use tools."});
   receipt.taskId=task.id;
   const {segment}=await check(task.id);

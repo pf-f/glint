@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { rpc, errText, safeRead, safeStore } from "./shared";
+import { streamRevision } from "./liveText";
 
 // Each Host writes its own snapshot during idle time. An event burst changes
 // only one pending value; opening or typing in the workbench never waits for it.
@@ -113,7 +114,7 @@ export function useInbox(hosts, revisions) {
           channels.current.get(host) === channel &&
           (channel.full || channel.dirty.size)
         ) {
-          const full = channel.full,
+          const version = channel.version, full = channel.full,
             taskIds = [...channel.dirty];
           channel.full = false;
           channel.dirty.clear();
@@ -226,7 +227,11 @@ export function useInbox(hosts, revisions) {
             });
             setErrors((old) => (old[host] ? { ...old, [host]: "" } : old));
           } catch (e) {
+            // A failed incremental read may have missed updates. Reconcile
+            // once on the next notification, never spin on a disconnected Host.
+            channel.full = true;
             if (current()) setErrors((old) => ({ ...old, [host]: errText(e) }));
+            if (channel.version === version) break;
           }
         }
         channel.busy = false;
@@ -252,39 +257,33 @@ function mergeEvents(a, b) {
   for (const e of b) bySeq.set(e.seq, e);
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
 }
-export function useDetail(host, id, tick) {
+export function useDetail(host, id, tick, positions) {
   const key = JSON.stringify([host, id]);
-  const cursor = useRef({ key: null, seq: 0 });
   const currentKey = useRef(key);
   currentKey.current = key;
-  const [state, set] = useState({
-    key: null,
-    value: null,
-    error: "",
-    loading: false,
-  });
+  const [state, set] = useState({ key: null, value: null, error: "", loading: false });
   const historyRequest = useRef(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const refresh = useRef(null);
+
+  // A busy tool can produce events faster than a remote open round-trip.
+  // Finish each read, then service all intervening notifications in one read.
   useEffect(() => {
-    if (!id) {
-      cursor.current = { key: null, seq: 0 };
-      return;
-    }
-    let alive = true;
-    const delta = cursor.current.key === key;
-    set((old) => ({
-      key,
-      value: old.key === key ? old.value : null,
-      error: "",
-      loading: true,
-    }));
+    setLoadingOlder(false);
+    if (!id) return;
+    let alive = true, busy = false, dirty = false, cursor = null;
+    set(old => ({ key, value: old.key === key ? old.value : null, error: "", loading: true }));
     async function load() {
-      let seq = delta ? cursor.current.seq : 0;
-      let page,
-        events = [];
+      const delta = cursor !== null;
+      const bookmark = !delta && positions.current.get(key);
+      let seq = cursor ?? 0;
+      let page, requestedAt;
+      const events = [];
       do {
+        requestedAt = streamRevision();
         page = await rpc(host, "task.open", {
           taskId: id,
-          limit: 120,
+          limit: bookmark ? Math.min(1000, Math.max(120, bookmark.count)) : 120,
           ...(delta ? { afterSeq: seq } : { tail: true }),
         });
         if (!alive) return;
@@ -293,42 +292,55 @@ export function useDetail(host, id, tick) {
         if (next <= seq) break;
         seq = next;
       } while (delta && page.hasMore);
-      cursor.current = { key, seq };
-      set((old) => {
+      // Restore only as far as the bookmarked row, without retaining message
+      // bodies or access rights from an earlier visit in a client-side cache.
+      let hasOlder = !!page.hasOlder;
+      while (bookmark && hasOlder && events[0]?.seq > bookmark.seq) {
+        const older = await rpc(host, "events.list", { taskId: id, beforeSeq: events[0].seq, limit: 120 });
+        if (!alive) return;
+        if (!older.events?.length || older.events[0].seq >= events[0].seq) break;
+        events.unshift(...older.events);
+        hasOlder = !!older.hasOlder;
+      }
+      cursor = seq;
+      set(old => {
         const before = delta && old.key === key ? old.value : null;
         return {
-          key,
-          error: "",
-          loading: false,
+          key, error: "", loading: false, requestedAt,
           value: {
             ...page,
             segments: page.segments || [],
             pendingApprovals: page.pendingApprovals || [],
-            events: mergeEvents(before?.events || [], events),
-            hasOlder: before?.hasOlder ?? !!page.hasOlder,
+            events: before && !events.length ? before.events : mergeEvents(before?.events || [], events),
+            hasOlder: before?.hasOlder ?? hasOlder,
           },
         };
       });
-      if (
-        seq &&
-        !page.task?.readOnly &&
-        !page.task?.archived &&
-        !page.task?.workspaceArchived &&
-        (page.task?.lastSeenSeq ?? -1) < seq
-      )
-        rpc(host, "task.markSeen", { taskId: id, upToSeq: seq }).catch(
-          () => {},
-        );
+      if (seq && !page.task?.readOnly && !page.task?.archived && !page.task?.workspaceArchived &&
+          (page.task?.lastSeenSeq ?? -1) < seq)
+        rpc(host, "task.markSeen", { taskId: id, upToSeq: seq }).catch(() => {});
     }
-    load().catch((e) => {
-      if (alive)
-        set((old) => ({ ...old, key, error: errText(e), loading: false }));
-    });
+    refresh.current = async () => {
+      dirty = true;
+      if (busy) return;
+      busy = true;
+      while (alive && dirty) {
+        dirty = false;
+        try { await load(); }
+        catch (e) {
+          if (alive) set(old => ({ ...old, key, error: errText(e), loading: false }));
+        }
+      }
+      busy = false;
+    };
     return () => {
       alive = false;
+      refresh.current = null;
+      historyRequest.current = null;
     };
-  }, [host, id, key, tick]);
-  const loadOlder = useCallback(async () => {
+  }, [host, id, key, positions]);
+  useEffect(() => { refresh.current?.(); }, [key, tick]);
+  const loadOlder = useCallback(async (beforeCommit) => {
     const before = state.value?.events[0]?.seq;
     if (
       !before ||
@@ -339,13 +351,15 @@ export function useDetail(host, id, tick) {
       return;
     const request = { key };
     historyRequest.current = request;
+    setLoadingOlder(true);
     try {
       const page = await rpc(host, "events.list", {
         taskId: id,
         beforeSeq: before,
         limit: 120,
       });
-      if (currentKey.current !== key) return;
+      if (currentKey.current !== key || historyRequest.current !== request) return;
+      if (page.events?.length && typeof beforeCommit === "function") beforeCommit();
       set((old) =>
         old.key === key && old.value
           ? {
@@ -359,14 +373,17 @@ export function useDetail(host, id, tick) {
           : old,
       );
     } catch (e) {
-      if (currentKey.current === key)
+      if (currentKey.current === key && historyRequest.current === request)
         set((old) => ({ ...old, error: errText(e) }));
     } finally {
-      if (historyRequest.current === request) historyRequest.current = null;
+      if (historyRequest.current === request) {
+        historyRequest.current = null;
+        setLoadingOlder(false);
+      }
     }
   }, [key, host, id, state.key, state.value]);
   return {
     ...(state.key === key ? state : { value: null, error: "", loading: !!id }),
-    loadOlder,
+    loadOlder, loadingOlder,
   };
 }

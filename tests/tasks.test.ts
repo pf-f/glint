@@ -748,6 +748,34 @@ test("single-file task approval scope is segment-bound and resolved as one nativ
   assert.equal(ws[0].defaultProviderId, "codex");
 });
 
+test("task snapshots identify live text and clear the dispatch after completion", async t => {
+  let started!: () => void, release!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  const finish = new Promise<void>(resolve => { release = resolve; });
+  const f = fixture(t, async (_, hooks) => {
+    hooks.onEvent({ type: "agent.delta", text: "正在整理" });
+    started();
+    await finish;
+    return "整理完毕";
+  });
+  const { task } = await f.create();
+  await ready;
+  const open = () => f.call("task.open", { taskId: task.id });
+  try {
+    const live = await open();
+    assert.equal(live.liveDraftText, "正在整理");
+    assert.ok(live.liveDispatchId);
+    assert.equal(live.liveDispatchId, live.events.find((e: any) => e.type === "delivery.dispatching").payload.dispatchId);
+  } finally {
+    release();
+    await f.wait();
+  }
+  const complete = await open();
+  assert.equal(complete.liveDispatchId, null);
+  assert.equal(complete.liveDraftText, "");
+  assert.equal(complete.events.find((e: any) => e.type === "agent.message").payload.text, "整理完毕");
+});
+
 test("stream deltas coalesce with correct offsets and a single durable message", async (t) => {
   const f = fixture(t, async (_prompt, hooks) => {
     for (const text of ["one", "two", "three"])
@@ -922,5 +950,28 @@ test("workspace defaults, ULID shape and v2 constraints survive reopen", async (
     );
   } finally {
     db.close();
+  }
+});
+
+test("restart releases a turn that never crossed the dispatch boundary", async (t) => {
+  let release!: () => void;
+  const waitForSnapshot = new Promise<void>(resolve => { release = resolve; });
+  const f = fixture(t, undefined, () => waitForSnapshot);
+  try {
+    const { task } = await f.create();
+    assert.equal(f.sent.length, 0);
+    f.reopen();
+    const restored = await f.call("task.open", { taskId: task.id });
+    assert.equal(restored.task.status, "interrupted");
+    const rejected = restored.events.find((e: any) =>
+      e.type === "delivery.rejected" && e.payload.reason === "host_restart");
+    assert.ok(rejected);
+    const { draft } = await f.call("task.recoverDraft", {
+      taskId: task.id, dispatchId: rejected.payload.dispatchId,
+    });
+    assert.equal(draft.text, "first");
+    assert.equal(f.sent.length, 0);
+  } finally {
+    release();
   }
 });

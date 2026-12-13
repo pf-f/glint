@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { createRequire } from "node:module";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 const loadNative = createRequire(
   path.join(process.env.GLINT_RUNTIME_DIR || process.cwd(), "glint-entry.cjs"),
 );
@@ -14,7 +14,7 @@ type Term = {
   kill: () => void;
   buffer: string;
   envKey?: string;
-  taskId: string;
+  taskId?: string;
   cwd: string;
 };
 const pythonPty = String.raw`import os,sys,pty,fcntl,termios,struct,select,signal,json,base64
@@ -51,10 +51,12 @@ export function createTerminals(
   getTask: (id: string) => Promise<any>,
   inspect: (p: any) => Promise<any>,
   notify: (m: string, p: any) => void,
+  checkFolder?: (cwd: string) => void,
 ) {
   const terms = new Map<string, Term>();
   const requests = new Map<string,number>();
   const opening = new Map<string, Promise<{terminalId: string; envKey: any; buffer: string}>>();
+  let closed = false;
   async function openTerminal(p: any, cols: number, rows: number, open:any) {
     const cwd = open.task.cwd,
       envKey = open.segments.at(-1)?.envKey;
@@ -65,21 +67,24 @@ export function createTerminals(
     if (existing)
       return { terminalId: existing[0], envKey, buffer: existing[1].buffer };
     let env: NodeJS.ProcessEnv = { ...process.env, TERM: "xterm-256color" };
-    delete env.ELECTRON_RUN_AS_NODE;
     if (envKey) {
       const e = await inspect({ envKey, cwd });
       if (!e.valid) throw Error("ERR_ENV_NOT_FOUND");
       env = await applyExecutionEnv(env, e);
     }
+    if (closed) throw Error("ERR_HOST_STOPPING");
+    for (const key of Object.keys(env)) {
+      if (/^GLINT_|^ELECTRON_RUN_AS_NODE$/i.test(key)) delete env[key];
+    }
     const terminalId = randomUUID(),
       shell =
-        process.platform === "win32" ? (process.env.ComSpec || "cmd.exe") :
+        process.platform === "win32" ? path.join(process.env.SystemRoot || "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe") :
         process.env.SHELL &&
         path.isAbsolute(process.env.SHELL) &&
         existsSync(process.env.SHELL)
           ? process.env.SHELL
           : "/bin/sh";
-    const shellArgs = process.platform === "win32" ? ["/d", "/q"] : envKey
+    const shellArgs = process.platform === "win32" ? ["-NoLogo", "-NoProfile"] : envKey
       ? {
           zsh: ["-f", "-i"],
           bash: ["--noprofile", "--norc", "-i"],
@@ -134,7 +139,7 @@ export function createTerminals(
           String(rows),
           ...shellArgs,
         ],
-        { cwd, env, stdio: ["pipe", "pipe", "pipe"] },
+        { cwd, env, stdio: ["pipe", "pipe", "ignore"] },
       );
       const decoder = new TextDecoder();
       createInterface({ input: proc.stdout }).on("line", (line) =>
@@ -169,9 +174,20 @@ export function createTerminals(
     const cols = Math.min(600, Math.max(10, Number(p.cols) || 80)),
       rows = Math.min(300, Math.max(2, Number(p.rows) || 24));
     if (method === "terminal.open") {
-      requests.set(p.taskId,(requests.get(p.taskId)??0)+1);
+      if (closed) throw Error("ERR_HOST_STOPPING");
+      const taskId = p.taskId;
+      if (taskId) requests.set(taskId, (requests.get(taskId) ?? 0) + 1);
       try {
-        const state=await getTask(p.taskId);
+        let state;
+        if (taskId) {
+          state = await getTask(taskId);
+        } else {
+          if (typeof p.cwd !== "string" || !path.isAbsolute(p.cwd)) throw Error("ERR_INVALID_CWD");
+          const cwd = realpathSync(p.cwd);
+          if (!statSync(cwd).isDirectory()) throw Error("ERR_INVALID_CWD");
+          checkFolder?.(cwd);
+          state = { task: { cwd }, segments: [{ envKey: p.envKey }] };
+        }
         const key=JSON.stringify([p.taskId,state.task.cwd,state.segments.at(-1)?.envKey]);
         const active=opening.get(key);
         if(active) return await active;
@@ -179,16 +195,24 @@ export function createTerminals(
         opening.set(key,pending);
         return await pending;
       } finally {
-        const remaining=(requests.get(p.taskId)??1)-1;
-        if(remaining) requests.set(p.taskId,remaining); else requests.delete(p.taskId);
+        if (taskId) {
+          const remaining = (requests.get(taskId) ?? 1) - 1;
+          if (remaining) requests.set(taskId, remaining);
+          else requests.delete(taskId);
+        }
       }
     }
     const t = terms.get(p.terminalId);
     if (!t) throw Error("ERR_TERMINAL_CLOSED");
     if (method === "terminal.write") {
-      const state=await getTask(t.taskId);
-      if(state.task.cwd!==t.cwd || state.task.archived || state.task.workspaceArchived)
-        throw Error("ERR_TERMINAL_WORKSPACE_CHANGED");
+      if (t.taskId) {
+        const state = await getTask(t.taskId);
+        if (state.task.cwd !== t.cwd || state.task.archived || state.task.workspaceArchived)
+          throw Error("ERR_TERMINAL_WORKSPACE_CHANGED");
+      } else {
+        checkFolder?.(t.cwd);
+      }
+      if (terms.get(p.terminalId) !== t) throw Error("ERR_TERMINAL_CLOSED");
       t.write(String(p.data ?? p.input ?? "").slice(0, 65536));
     }
     else if (method === "terminal.resize") t.resize(cols, rows);
@@ -201,7 +225,11 @@ export function createTerminals(
     hasTask: (id: string): boolean => requests.has(id) || [...terms.values()].some(term => term.taskId === id),
     count: () => terms.size + opening.size,
     close: () => {
-      for (const t of terms.values()) t.kill();
+      closed = true;
+      for (const t of terms.values()) {
+        try { t.kill(); } catch {}
+      }
+      terms.clear();
     },
   };
 }

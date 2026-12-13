@@ -1,5 +1,6 @@
 import ProfileExport from "./ProfileExport";
 import ProviderSettings from "./ProviderSettings";
+import { sshMessage } from "./ssh-messages";
 import React, { useEffect, useState } from "react";
 import {
   Bell,
@@ -53,6 +54,38 @@ function Toggle({ value, onChange, label, disabled = false }) {
     </button>
   );
 }
+function SshSignIn({ busy, authenticate }) {
+  const t = useT();
+  const [kind, setKind] = useState("password");
+  return (
+    <form onSubmit={(event) => {
+      event.preventDefault();
+      const { credential, deployKey } = event.currentTarget.elements;
+      const value = credential.value;
+      credential.value = "";
+      if (value) authenticate(value, kind, deployKey.checked);
+    }}>
+      <Field label={t("登录方式", "Sign-in method")}>
+        <Select value={kind} onChange={setKind} disabled={busy} label={t("登录方式", "Sign-in method")}>
+          <option value="password">{t("服务器密码", "Server password")}</option>
+          <option value="passphrase">{t("私钥口令", "Private key passphrase")}</option>
+        </Select>
+      </Field>
+      <Field label={kind === "password" ? t("服务器密码", "Server password") : t("私钥口令", "Private key passphrase")}>
+        <input key={kind} type="password" name="credential" autoComplete="off" maxLength={1023} required disabled={busy} />
+      </Field>
+      <p>
+        <label>
+          <input type="checkbox" name="deployKey" disabled={busy} />{" "}
+          {t("在服务器上安装 Glint 专用公钥，用于以后自动连接", "Install a dedicated Glint public key on this host for automatic reconnection")}
+        </label>
+      </p>
+      <button className="primary" disabled={busy}>
+        {t("登录 SSH", "Sign in to SSH")}
+      </button>
+    </form>
+  );
+}
 export default function Settings({
   initial,
   close,
@@ -73,6 +106,10 @@ export default function Settings({
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
   const [desktopInfo, setDesktopInfo] = useState(null);
+  useEffect(() => {
+    if (target !== "local" && !hosts.some((h) => h.id === target))
+      setTarget("local");
+  }, [hosts, target]);
   useEffect(() => {
     let alive = true;
     window.glint
@@ -104,6 +141,7 @@ export default function Settings({
     [sshLabel, setSshLabel] = useState(""),
     [port, setPort] = useState(""),
     [probe, setProbe] = useState(null),
+    [hostProgress, setHostProgress] = useState(""),
     [id, setId] = useState(null);
   const [toolPaths, setToolPaths] = useState({}),
     [removeId, setRemoveId] = useState(null),
@@ -128,16 +166,38 @@ export default function Settings({
     port: port ? Number(port) : undefined,
     identityFile: hostKey || undefined,
   });
-  async function testConnection() {
+  async function hostAction(message, fn) {
+    if (busy) return;
     await run(async () => {
-      setId(null);
-      setProbe(await rpc("local", "host.testSsh", connectionArgs()));
+      setHostProgress(message);
+      try {
+        await fn();
+      } catch (e) {
+        const code = errText(e).match(/\bERR_[A-Z0-9_]+\b/)?.[0];
+        setProbe((value) => code === "ERR_SSH_AUTH_REQUIRED"
+          ? { reachable: false, errorCode: code }
+          : { ...value, actionError: code || "ERR_SSH_CONNECTION" });
+      } finally {
+        setHostProgress("");
+      }
+    });
+  }
+  function testConnection(hostId = null) {
+    if (busy) return;
+    setId(hostId);
+    setProbe(null);
+    return hostAction(t("正在测试 SSH 连接…", "Testing SSH connection…"), async () => {
+      setProbe(await rpc("local", "host.testSsh", hostId ? { hostId } : connectionArgs()));
     });
   }
   async function saveProbeHost() {
     if (id) return id;
     const { host: saved } = await rpc("local", "host.save", connectionArgs());
     setId(saved.id);
+    setSsh("");
+    setSshLabel("");
+    setPort("");
+    setHostKey("");
     onReload();
     return saved.id;
   }
@@ -192,6 +252,92 @@ export default function Settings({
         </option>
       ))}
     </Select>
+  );
+  const errorCode = probe?.errorCode || probe?.error;
+  const authRequired = ["ERR_SSH_AUTH_REQUIRED", "ERR_SSH_AUTH_FAILED", "ERR_SSH_KEY_DEPLOY", "ERR_SSH_KEY_DEPLOY_VERIFY"].includes(errorCode);
+  const probeResult = (probe || hostProgress) && (
+    <div className="settings-result">
+      {hostProgress && <p role="status">{hostProgress}</p>}
+      {probe?.actionError && <ErrorLine>{sshMessage(probe.actionError, t)}</ErrorLine>}
+      {errorCode && <ErrorLine>{sshMessage(errorCode, t)}</ErrorLine>}
+      {probe?.hostKey && (
+        <>
+          <pre>{probe.hostKey.algorithm}{"\n"}{probe.hostKey.fingerprint}</pre>
+          <button
+            className="primary"
+            disabled={busy}
+            onClick={() => hostAction(t("正在验证服务器指纹…", "Verifying server fingerprint…"), async () => {
+              const hostId = await saveProbeHost();
+              setProbe(await rpc("local", "host.verifySshKey", { hostId, ...probe.hostKey }));
+            })}
+          >
+            {t("信任此指纹并保存到 SSH", "Trust this fingerprint in SSH")}
+          </button>
+        </>
+      )}
+      {authRequired && window.glint?.authenticateSsh && (
+        <SshSignIn busy={busy} authenticate={(credential, kind, deployKey) =>
+          hostAction(t("正在登录 SSH…", "Signing in to SSH…"), async () => {
+            const hostId = await saveProbeHost();
+            const result = await window.glint.authenticateSsh(hostId, credential, kind, deployKey);
+            setProbe(result.errorCode === "ERR_SSH_AUTH_REQUIRED" ? { ...result, errorCode: "ERR_SSH_AUTH_FAILED" } : result);
+            onReload();
+          })
+        } />
+      )}
+      {errorCode && !probe?.hostKey && errorCode !== "ERR_SSH_HOST_KEY_CHANGED" && window.glint?.openHostLogin && (
+        <button
+          disabled={busy}
+          onClick={() =>
+            hostAction(t("正在打开系统终端…", "Opening system terminal…"), async () => {
+              const r = await window.glint.openHostLogin(
+                await saveProbeHost(),
+              );
+              if (!r?.opened) throw Error("ERR_SSH_TERMINAL");
+            })
+          }
+        >
+          {t("在原生终端登录 SSH", "Open SSH sign-in in Terminal")}
+        </button>
+      )}
+      {probe?.reachable && (
+        <>
+          {probe.remoteOs && <p>{probe.remoteOs}</p>}
+          {probe.keyDeployed && <p role="status">{t("已验证 Glint 专用公钥。", "The dedicated Glint key is verified.")}</p>}
+          {probe.temporaryAuth && <p>{t("此次登录有效两分钟。断开后可重新输入凭据。", "This sign-in is available for two minutes. After disconnecting, sign in again.")}</p>}
+          {(!probe.daemonInstalled || probe.updateRequired) && (
+            <p>
+              {t(`将在 ${probe.remoteRoot} 部署 Glint ${probe.localBuild}。`, `Glint ${probe.localBuild} will be installed in ${probe.remoteRoot}.`)}
+              {!probe.nodePath && " " + t("Glint 会上传便携 Node。", "Glint will upload portable Node.")}
+            </p>
+          )}
+          <button
+          className="primary"
+          disabled={busy}
+          onClick={() =>
+            hostAction(t("正在准备远端 Glint 并连接…", "Preparing and connecting to Glint on the host…"), async () => {
+              await rpc("local", "host.bootstrapAndConnect", {
+                hostId: await saveProbeHost(),
+                confirmBootstrap: true,
+              });
+              setProbe(null);
+              onReload();
+              notify(t("主机已连接", "Host connected"));
+            })
+          }
+        >
+          {probe.updateRequired
+            ? t("确认更新并连接", "Approve update and connect")
+            : probe.daemonInstalled
+              ? t("连接现有服务", "Connect to service")
+              : t(
+                  "确认部署并连接",
+                  "Approve deployment and connect",
+                )}
+          </button>
+        </>
+      )}
+    </div>
   );
   return (
     <Modal wide title={t("设置", "Settings")} close={close}>
@@ -367,51 +513,47 @@ export default function Settings({
           {section === "hosts" && (
             <>
               {hosts.map((h) => (
-                <div className="setting-row" key={h.id}>
-                  <div>
-                    <strong>{h.label}</strong>
-                    <small>
-                      {h.sshTarget || t("此设备", "This device")} ·{" "}
-                      {statusName(h.status, t)}
-                      {Number.isFinite(h.latencyMs) &&
-                        " · " + h.latencyMs + " ms"}
-                    </small>
-                  </div>
-                  {h.id !== "local" && (
-                    <div className="actions">
-                      <button
-                        disabled={busy}
-                        onClick={() =>
-                          run(async () => {
-                            if (h.status === "connected")
-                              await rpc("local", "host.disconnect", {
-                                hostId: h.id,
-                              });
-                            else {
-                              setId(h.id);
-                              setProbe(
-                                await rpc("local", "host.testSsh", {
-                                  hostId: h.id,
-                                }),
-                              );
-                            }
-                            onReload();
-                          })
-                        }
-                      >
-                        {h.status === "connected"
-                          ? t("断开", "Disconnect")
-                          : t("检查连接", "Test")}
-                      </button>
-                      <button
-                        className="danger"
-                        disabled={busy}
-                        onClick={() => setRemoveId(h.id)}
-                      >
-                        {t("移除", "Remove")}
-                      </button>
+                <div key={h.id}>
+                  <div className="setting-row">
+                    <div>
+                      <strong>{h.label}</strong>
+                      <small>
+                        {h.sshTarget || t("此设备", "This device")} ·{" "}
+                        {h.port ? t(`端口 ${h.port}`, `Port ${h.port}`) + " · " : ""}
+                        {statusName(h.status, t)}
+                        {Number.isFinite(h.latencyMs) &&
+                          " · " + h.latencyMs + " ms"}
+                      </small>
                     </div>
-                  )}
+                    {h.id !== "local" && (
+                      <div className="actions">
+                        <button
+                          disabled={busy}
+                          onClick={() => {
+                            if (h.status !== "connected") return testConnection(h.id);
+                            setId(h.id);
+                            setProbe(null);
+                            return hostAction(t("正在断开连接…", "Disconnecting…"), async () => {
+                              await rpc("local", "host.disconnect", { hostId: h.id });
+                              onReload();
+                            });
+                          }}
+                        >
+                          {h.status === "connected"
+                            ? t("断开", "Disconnect")
+                            : t("检查连接", "Test")}
+                        </button>
+                        <button
+                          className="danger"
+                          disabled={busy}
+                          onClick={() => setRemoveId(h.id)}
+                        >
+                          {t("移除", "Remove")}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {id === h.id && probeResult}
                 </div>
               ))}
               {removeId && (
@@ -433,6 +575,10 @@ export default function Settings({
                           await rpc("local", "host.remove", {
                             hostId: removeId,
                           });
+                          if (id === removeId) {
+                            setId(null);
+                            setProbe(null);
+                          }
                           setRemoveId(null);
                           onReload();
                         })
@@ -448,9 +594,10 @@ export default function Settings({
                 <Field label={t("显示名", "Display name")}>
                   <input
                     value={sshLabel}
+                    disabled={busy}
                     onChange={(e) => {
                       setSshLabel(e.target.value);
-                      setProbe(null);
+                      if (!id) setProbe(null);
                     }}
                   />
                 </Field>
@@ -461,9 +608,10 @@ export default function Settings({
                     min="1"
                     max="65535"
                     value={port}
+                    disabled={busy}
                     onChange={(e) => {
                       setPort(e.target.value);
-                      setProbe(null);
+                      if (!id) setProbe(null);
                     }}
                   />
                 </Field>
@@ -471,83 +619,29 @@ export default function Settings({
               <Field label="SSH">
                 <input
                   value={ssh}
+                  disabled={busy}
                   placeholder="user@host"
                   onChange={(e) => {
                     setSsh(e.target.value);
-                    setProbe(null);
+                    if (!id) setProbe(null);
                   }}
                 />
               </Field>
               <Field label={t("可选私钥路径", "Identity file (optional)")}>
                 <input
                   value={hostKey}
+                  disabled={busy}
                   onChange={(e) => {
                     setHostKey(e.target.value);
-                    setProbe(null);
+                    if (!id) setProbe(null);
                   }}
                   placeholder="~/.ssh/…"
                 />
               </Field>
-              <button disabled={busy || !ssh.trim()} onClick={testConnection}>
+              <button disabled={busy || !ssh.trim()} onClick={() => testConnection()}>
                 {t("测试连接", "Test connection")}
               </button>
-              {probe && (
-                <div className="settings-result">
-                  {probe.remoteInfo && (
-                    <pre>
-                      {typeof probe.remoteInfo === "string"
-                        ? probe.remoteInfo
-                        : JSON.stringify(probe.remoteInfo, null, 2)}
-                    </pre>
-                  )}
-                  {probe.bootstrapCommandPreview && (
-                    <pre>{probe.bootstrapCommandPreview}</pre>
-                  )}
-                  <ErrorLine>{probe.error}</ErrorLine>
-                  {!probe.reachable && window.glint?.openHostLogin && (
-                    <button
-                      disabled={busy}
-                      onClick={() =>
-                        run(async () => {
-                          const r = await window.glint.openHostLogin(
-                            await saveProbeHost(),
-                          );
-                          if (r?.command && !r.opened)
-                            setProbe({ ...probe, error: r.command });
-                        })
-                      }
-                    >
-                      {t("在原生终端登录 SSH", "Open SSH sign-in in Terminal")}
-                    </button>
-                  )}
-                  {probe.reachable && (
-                    <button
-                      className="primary"
-                      disabled={busy}
-                      onClick={() =>
-                        run(async () => {
-                          await rpc("local", "host.bootstrapAndConnect", {
-                            hostId: await saveProbeHost(),
-                            confirmBootstrap: true,
-                          });
-                          setProbe(null);
-                          onReload();
-                          notify(t("主机已连接", "Host connected"));
-                        })
-                      }
-                    >
-                      {probe.updateRequired
-                        ? t("确认更新并连接", "Approve update and connect")
-                        : probe.daemonInstalled
-                          ? t("连接现有服务", "Connect to service")
-                          : t(
-                              "确认部署并连接",
-                              "Approve deployment and connect",
-                            )}
-                    </button>
-                  )}
-                </div>
-              )}
+              {(!id || !hosts.some((h) => h.id === id)) && probeResult}
             </>
           )}
           {section === "providers" && <>
@@ -618,7 +712,7 @@ export default function Settings({
                     initialCwd={target === host ? cwd : ""}
                     profileId={profileState.manifest.id}
                     envKey={target === host ? task?.envKey : undefined}
-                    readOnly={task?.readOnly}
+                    readOnly={target === host && !!task?.readOnly}
                   />
                   {(profileState.manifest?.mcpServers || []).map((tool) => (
                     <section className="setting-card" key={tool.name}>
@@ -667,7 +761,7 @@ export default function Settings({
                     </section>
                   ))}
                   <button
-                    onClick={() =>
+                    onClick={() => {
                       setEdit({
                         id: "",
                         name: (profileState.manifest?.name || "") + " copy",
@@ -676,8 +770,9 @@ export default function Settings({
                         icon: profileState.manifest?.icon || "layers",
                         panels: profileState.manifest?.workspaceDefaults
                           ?.defaultPanels || ["files", "preview"],
-                      })
-                    }
+                      });
+                      setProfileState(null);
+                    }}
                   >
                     {t("复制为自定义", "Duplicate profile")}
                   </button>

@@ -86,6 +86,7 @@ async function snapshot(root: string) {
   while (stack.length && !partial) {
     const dir = stack.pop()!;
     const rows = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const filePaths: string[] = [];
     for (const e of rows) {
       if (ignore.has(e.name) || e.isSymbolicLink()) continue;
       if (++count > 20000) {
@@ -94,9 +95,14 @@ async function snapshot(root: string) {
       }
       const abs = path.join(dir, e.name);
       if (e.isDirectory()) stack.push(abs);
-      else if (e.isFile()) {
-        const s = await stat(abs).catch(() => null);
-        if (s) out[path.relative(root, abs)] = s.size + ":" + s.mtimeMs;
+      else if (e.isFile()) filePaths.push(abs);
+    }
+    for (let i = 0; i < filePaths.length; i += 32) {
+      const batch = filePaths.slice(i, i + 32);
+      const stats = await Promise.all(batch.map((abs) => stat(abs).catch(() => null)));
+      for (let j = 0; j < batch.length; j++) {
+        const s = stats[j];
+        if (s) out[path.relative(root, batch[j])] = s.size + ":" + s.mtimeMs;
       }
     }
   }
@@ -374,11 +380,15 @@ export function createFiles(
             },
           )
         ).stdout;
-      let isGitRepo = true;
-      try {
-        await git("rev-parse", "--show-toplevel");
-      } catch {
-        isGitRepo = false;
+      let top = "";
+      let isGitRepo = false;
+      if (method === "fs.gitDiff") {
+        try {
+          top = (await git("rev-parse", "--show-toplevel")).trim();
+          isGitRepo = !!top;
+        } catch {
+          isGitRepo = false;
+        }
       }
       if (!isGitRepo || method === "fs.changedFiles") {
         const key=baselineKey(p.taskId,cwd);
@@ -413,63 +423,63 @@ export function createFiles(
             })),
         };
       }
-      const top = (await git("rev-parse", "--show-toplevel")).trim();
-      const raw = await git(
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--no-renames",
-        "--untracked-files=all",
-        "--",
-        ".",
-      );
-      const branch = (await git("branch", "--show-current")).trim();
-      const files = [];
-      for (const entry of raw.split("\0").filter(Boolean).slice(0, 150)) {
-        const file = entry.slice(3);
-        let patchText = "";
-        try {
-          const target = path.join(top, file);
-          if (!entry.startsWith("??")) {
-            patchText = await git(
-              "diff",
-              "--no-ext-diff",
-              "--no-textconv",
-              "HEAD",
-              "--",
-              target,
-            ).catch(
-              async () =>
-                (await git("diff", "--cached", "--no-ext-diff", "--", target)) +
-                (await git("diff", "--no-ext-diff", "--", target)),
-            );
-          } else {
-            const safe = await inside(cwd, target);
-            const s = await stat(safe);
-            if (s.isFile() && s.size < 512 * KiB) {
-              const text = await readFile(safe, "utf8");
-              if (!text.includes("\0"))
-                patchText = text
-                  .split("\n")
-                  .map((line) => "+" + line)
-                  .join("\n");
+      const [raw, branchRaw, hasHead] = await Promise.all([
+        git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", "."),
+        git("branch", "--show-current").catch(() => ""),
+        git("rev-parse", "--verify", "HEAD").then(() => true, () => false),
+      ]);
+      const branch = branchRaw.trim();
+      const entries = raw.split("\0").filter(Boolean).slice(0, 150);
+      const files: Array<{
+        path: string;
+        status: string;
+        patch: string;
+        additions: number;
+        deletions: number;
+      }> = new Array(entries.length);
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < entries.length) {
+          const idx = cursor++;
+          const entry = entries[idx];
+          const file = entry.slice(3);
+          let patchText = "";
+          try {
+            const target = path.join(top, file);
+            if (!entry.startsWith("??")) {
+              patchText = hasHead
+                ? await git("diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", target)
+                : (await git("diff", "--cached", "--no-ext-diff", "--", target)) +
+                  (await git("diff", "--no-ext-diff", "--", target));
+            } else {
+              const safe = await inside(cwd, target);
+              const s = await stat(safe);
+              if (s.isFile() && s.size < 512 * KiB) {
+                const text = await readFile(safe, "utf8");
+                if (!text.includes("\0"))
+                  patchText = text
+                    .split("\n")
+                    .map((line) => "+" + line)
+                    .join("\n");
+              }
             }
+          } catch {
+            /* Listing remains useful for unreadable changes. */
           }
-        } catch {
-          /* Listing remains useful for unreadable changes. */
+          files[idx] = {
+            path: path.relative(cwd, path.join(top, file)),
+            status: entry.slice(0, 2).trim().replace("??", "A"),
+            patch: patchText.slice(0, 96 * KiB),
+            additions: patchText
+              .split("\n")
+              .filter((l) => l.startsWith("+") && !l.startsWith("+++")).length,
+            deletions: patchText
+              .split("\n")
+              .filter((l) => l.startsWith("-") && !l.startsWith("---")).length,
+          };
         }
-        files.push({
-          path: path.relative(cwd, path.join(top, file)),
-          status: entry.slice(0, 2).trim().replace("??", "A"),
-          patch: patchText.slice(0, 96 * KiB),
-          additions: patchText
-            .split("\n")
-            .filter((l) => l.startsWith("+") && !l.startsWith("+++")).length,
-          deletions: patchText
-            .split("\n")
-            .filter((l) => l.startsWith("-") && !l.startsWith("---")).length,
-        });
-      }
+      };
+      await Promise.all(Array.from({ length: Math.min(6, entries.length) }, worker));
       return { isGitRepo, branch, files };
     }
     const file = await inside(cwd, p.relOrAbsPath || p.path || "."),

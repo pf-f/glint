@@ -37,8 +37,8 @@ function xmlText(text: string) {
 }
 
 export function windowsTaskToast(options: { title: string; body: string; silent: boolean }) {
-  // Electron's Windows COM activator matches tag in the launch arguments to
-  // a live Notification's id. The default toast omits those arguments.
+  // Match the opaque tag in both the COM activation and instance click paths.
+  // Leave host and task identifiers out of the OS payload.
   const id = randomUUID();
   const toastXml = `<toast launch="type=click&amp;tag=${id}">` +
     `<visual><binding template="ToastGeneric"><text>${xmlText(options.title)}</text>` +

@@ -88,7 +88,7 @@ export default function Handoff({
       !!pickEnvironment,
   );
   useEffect(() => {
-    if (target || !candidates.length) return;
+    if ((resumeDraftId && !hydrated.current) || target || !candidates.length) return;
     const first = candidates.find((p) => p.id === initialTarget)?.id || available[0]?.id || candidates[0].id;
     setTarget(first);
     if (!sameAgent && !initialModel) {
@@ -96,11 +96,11 @@ export default function Handoff({
       setModel(last?.modelId || "");
       setEffort(last?.reasoningEffort);
     }
-  }, [available, candidates, target, initialTarget, initialModel, sameAgent]);
+  }, [available, candidates, target, initialTarget, initialModel, sameAgent, resumeDraftId]);
   const cache = useResource(
     host,
     "provider.listModels",
-    { providerId: target, cwd: task.cwd, cachedOnly: target !== "opencode" },
+    { providerId: target, cwd: task.cwd },
     refresh,
     !!target && !receiptId,
   );
@@ -229,15 +229,22 @@ export default function Handoff({
       alive.current = false;
     };
   }, []);
+  const [cancelFailed, setCancelFailed] = useState(false);
   async function cancel() {
     if (pending.current) return;
     const active = draft || previousDraft;
-    if (active && !receiptId) {
+    if (active && !receiptId && !cancelFailed) {
       pending.current = true;
       setBusy(true);
       try {
         await rpc(host, "handoff.cancel", { handoffId: active.id });
       } catch (e) {
+        const msg = errText(e);
+        if (/ERR_(HOST_DISCONNECTED|HANDOFF_STALE|NOT_FOUND)/.test(msg)) {
+          close();
+          return;
+        }
+        setCancelFailed(true);
         failure(e);
         return;
       } finally {
@@ -449,6 +456,9 @@ export default function Handoff({
         <div className="context-path">
           {host} · {task.cwd}
         </div>
+        {resumeDraftId && !hydrated.current && !error && (
+          <p className="search-note" role="status">{t("正在读取交接草稿…", "Loading handoff draft…")}</p>
+        )}
         {!item && !receiptId && (!resumeDraftId || hydrated.current) && (
           <>
             {(worktrees.value?.canSwitch || worktreeCwd) && (
@@ -569,8 +579,7 @@ export default function Handoff({
                       )
                     : catalog?.status === "ready" || eligible.length
                       ? t("已加载官方模型列表", "Provider catalog loaded")
-                      : catalog?.sourceNote ||
-                        t("尚未核验可用模型", "No verified model list yet")}
+                      : t("尚未核验可用模型", "No verified model list yet")}
               </span>
               <button
                 onClick={checkModels}
@@ -674,8 +683,8 @@ export default function Handoff({
             </div>
             <small>
               {t(
-                "附件按原始字节计量：单份 6 MiB，总计 16 MiB。",
-                "Attachment limits are measured in original bytes: 6 MiB per file and 16 MiB total.",
+                "最多 32 个附件，每个 50 MiB，合计 100 MiB。文档和大文件保存在执行机上，按路径交给助理。",
+                "Up to 32 files, 50 MiB each and 100 MiB total. Documents and large files are shared by path on the execution host.",
               )}
             </small>
             <div className="attachment-action">
@@ -876,6 +885,7 @@ export default function Handoff({
                 <details className="snapshot-file" key={i}>
                   <summary>
                     {a.name} · {a.size} B
+                    {a.storage === "host_file" && t(" · 执行机文件", " · Host file")}
                   </summary>
                   <code>{a.sha256}</code>
                   <FrozenFile attachment={a} />
@@ -913,7 +923,11 @@ export default function Handoff({
         )}
       <footer className="modal-foot">
         <button onClick={cancel} disabled={busy}>
-          {receiptId ? t("关闭", "Close") : t("取消", "Cancel")}
+          {cancelFailed
+            ? t("直接关闭", "Close anyway")
+            : receiptId
+              ? t("关闭", "Close")
+              : t("取消", "Cancel")}
         </button>
         {draft && !receiptId && !editing && (
           <button disabled={busy} onClick={change}>
@@ -988,6 +1002,15 @@ export default function Handoff({
 function FrozenFile({ attachment }) {
   const t = useT(),
     [open, setOpen] = useState(false);
+  if (attachment.storage === "host_file")
+    return (
+      <p>
+        {t(
+          "发送前会核对文件指纹。助理仅收到快照路径，需用现有工具和权限在执行机上读取。快照连续 30 天未使用后清理。",
+          "Glint verifies the file and sends its path. The assistant needs a tool with permission to read it on this host. Unused snapshots expire after 30 days.",
+        )}
+      </p>
+    );
   if (!open)
     return (
       <button onClick={() => setOpen(true)}>

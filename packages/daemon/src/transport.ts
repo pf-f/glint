@@ -13,6 +13,8 @@ export function hostRequestTimeout(method: string, params: unknown) {
   )
     return hostRequestTimeout(p.method, p.params);
   if (method === "parallel.probe" && p.forceRefresh === true) return 240_000;
+  // A first SSH setup may download and copy a portable runtime before opening the tunnel.
+  if (method === "host.bootstrapAndConnect") return 360_000;
   // Includes binary discovery, official pricing and the bounded native catalogue handshake.
   return (method === "provider.listModels" || method === "task.create") &&
     p.providerId === "opencode" &&

@@ -9,7 +9,12 @@ import { finishCodexGrouping, type NativeGroup } from "./native-groups.ts";
 
 type NativeRpc = ReturnType<typeof stdioRpc>;
 export interface NativeMessage { role: "user" | "assistant"; text: string; turnId?: string; historyIndex?: number }
-export interface NativeSnapshot { cursor: string | null; gap: boolean; messages: NativeMessage[]; section?: string; projectId?: string; title?: string }
+export interface NativeSnapshot {
+  cursor: string | null; gap: boolean; messages: NativeMessage[];
+  section?: string; projectId?: string; title?: string;
+  verifiedIdle?: boolean;
+  requiresIdleConfirmation?: boolean;
+}
 export const absent = () => fail("日常账号里找不到这条会话，或工作目录已经变化。", "ERR_NATIVE_SESSION_MISSING");
 const busy = () => fail("这条会话仍在官方应用中运行。请等待回合结束后再接回。", "ERR_NATIVE_SESSION_BUSY");
 const archived = () => fail("这条会话已在官方客户端归档。要在官方客户端继续，请先恢复会话。", "ERR_NATIVE_ARCHIVED");
@@ -69,7 +74,11 @@ export function externalCodexTurns(thread: Dict, after?: string | null): NativeS
       }
     }
   }
-  return { cursor, gap, messages, section: thread.section?.name, projectId: thread.projectId };
+  const terminalHistory = turns.length > 0 &&
+    turns.every((turn: Dict) => ["completed", "interrupted", "failed"].includes(turn.status));
+  return { cursor, gap, messages, section: thread.section?.name, projectId: thread.projectId,
+    ...(terminalHistory && thread.status?.type === "idle" ? { verifiedIdle: true } : {}),
+    ...(terminalHistory && thread.status?.type === "notLoaded" ? { requiresIdleConfirmation: true } : {}) };
 }
 export function externalOpenCodeMessages(data: Dict, after?: string | null): NativeSnapshot {
   const rows: Dict[] = Array.isArray(data.messages) ? data.messages : [];
@@ -90,7 +99,10 @@ export function externalOpenCodeMessages(data: Dict, after?: string | null): Nat
       messages.push({role:row.type, text:body, turnId:row.id});
     }
   }
-  return {cursor, gap, messages, projectId:data.info?.projectID, title:typeof data.info?.title === "string" ? data.info.title : undefined};
+  const verifiedIdle = Number.isFinite(time?.idle) && time.idle > 0 &&
+    (time.busy === undefined || (Number.isFinite(time.busy) && time.idle >= time.busy));
+  return {cursor, gap, messages, projectId:data.info?.projectID, title:typeof data.info?.title === "string" ? data.info.title : undefined,
+    ...(verifiedIdle ? { verifiedIdle } : {})};
 }
 
 type ReplayedMessage = Pick<NativeMessage,"role"|"text">;
@@ -126,7 +138,7 @@ async function agyHistory(binary: string, id: string, cwd: string, after?: strin
     const init=await rpc.call("initialize",{protocolVersion:1, clientCapabilities:{}, clientInfo:{name:"glint",version:"1"}},5000);
     if (init.agentCapabilities?.loadSession !== true || !/antigravity/i.test(init.agentInfo?.name || "")) return {cursor:null,gap:true,messages:[]};
     const loaded=await rpc.call("session/load",{cwd,sessionId:id,mcpServers:[]},9000);
-    if (loaded.sessionId !== id) throw absent();
+    if (loaded?.sessionId != null && loaded.sessionId !== id) throw absent();
     const result=externalAgyMessages(rows,after);
     return {...result,gap:gap||result.gap||!rows.length};
   } finally { await rpc.close(); }

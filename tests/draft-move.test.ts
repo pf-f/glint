@@ -3,6 +3,21 @@ import test from "node:test";
 // @ts-expect-error The untyped browser module is exercised directly.
 import { draftKey, flushDrafts, moveUnboundDraft, readDraft, writeDraft } from "../packages/web/src/viewState.js";
 
+test("review source lookups survive formatting and are pruned when the editable citation is removed", t => {
+  t.mock.method(globalThis, "setTimeout", () => 0);
+  const key = draftKey("local", "task-with-review", "");
+  const a = { short: "— Reviewer [#1]", full: "— Reviewer\nSource event-A" };
+  const b = { short: "— Reviewer [#12]", full: "— Reviewer\nSource event-B" };
+  const retained = { attachments: ["source.txt"] };
+  writeDraft(key, { ...retained, text: a.full + "\n" + b.short, reviewSources: [a,b] });
+  assert.deepEqual(readDraft(key).reviewSources, [a,b]);
+  writeDraft(key, { ...readDraft(key), text: "Edited text\n" + b.short });
+  assert.deepEqual(readDraft(key).reviewSources, [b]);
+  writeDraft(key, { ...readDraft(key), text: "" });
+  assert.deepEqual(readDraft(key), { ...retained, text: "" });
+  writeDraft(key, {});
+});
+
 test("changing a new task's folder never clears its only up-to-date draft", (t) => {
   const saved = new Map<string, string>();
   let refused = "";

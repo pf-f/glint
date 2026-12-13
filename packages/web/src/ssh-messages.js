@@ -1,0 +1,35 @@
+const messages = {
+  ERR_SSH_TARGET: ["请填写有效的 SSH 用户名和主机地址。", "Enter a valid SSH user and host address."],
+  ERR_SSH_PORT: ["SSH 端口必须在 1 到 65535 之间。", "Enter an SSH port between 1 and 65535."],
+  ERR_INVALID_IDENTITY_PATH: ["请填写私钥的绝对路径。", "Enter the full path to the private key."],
+  ERR_SSH_UNKNOWN_HOST: ["首次连接此主机。请向服务器管理员核对指纹。", "First connection to this host. Verify the fingerprint with the server administrator."],
+  ERR_SSH_HOST_KEY_CHANGED: ["服务器指纹已变化。请核对服务器身份和本机 SSH 的已知主机记录。", "The server fingerprint changed. Verify the host identity and your local SSH known-hosts record."],
+  ERR_SSH_HOST_KEY_VERIFICATION: ["无法验证服务器指纹。请检查本机 SSH 的已知主机记录。", "Could not verify the server fingerprint. Check your local SSH known-hosts record."],
+  ERR_SSH_HOST_KEY_SAVE: ["OpenSSH 未能保存服务器指纹。请检查已知主机文件的权限，或在系统终端完成首次验证。", "OpenSSH could not save the fingerprint. Check your known-hosts permissions or finish verification in the system terminal."],
+  ERR_SSH_AUTH_REQUIRED: ["SSH 需要密码或已配置私钥的口令。", "SSH requires a password or the passphrase for a configured private key."],
+  ERR_SSH_AUTH_FAILED: ["SSH 登录未通过。请检查凭据或在系统终端登录。", "SSH sign-in failed. Check the credential or sign in from the system terminal."],
+  ERR_SSH_INTERACTIVE_PROXY: ["此连接使用 SSH 跳板。请在系统终端完成登录，或为跳板和目标主机配置公钥。", "This connection uses an SSH jump host. Sign in from the system terminal or configure public keys for the jump host and destination."],
+  ERR_SSH_CREDENTIAL: ["请输入有效的 SSH 凭据。", "Enter a valid SSH credential."],
+  ERR_SSH_HOSTNAME: ["无法解析服务器地址。", "Could not resolve the SSH host."],
+  ERR_SSH_REFUSED: ["服务器拒绝连接。请检查 SSH 服务和端口。", "The host refused the connection. Check the SSH service and port."],
+  ERR_SSH_TIMEOUT: ["连接超时。请检查网络、服务器地址和端口。", "The connection timed out. Check the network, host address, and port."],
+  ERR_SSH_CLIENT_MISSING: ["找不到系统 OpenSSH 客户端。请安装后重试。", "OpenSSH is unavailable. Install the system SSH client and try again."],
+  ERR_SSH_KEY_DEPLOY: ["无法安装专用公钥。请检查远端账户的 SSH 目录权限。", "Could not install the dedicated public key. Check the remote account’s SSH directory permissions."],
+  ERR_SSH_KEY_DEPLOY_VERIFY: ["服务器未接受专用公钥。请检查远端 SSH 的公钥认证设置。", "The server did not accept the dedicated public key. Check its public-key authentication settings."],
+  ERR_SSH_TERMINAL: ["无法打开系统终端。", "Could not open the system terminal."],
+  ERR_SSH_BUSY: ["此主机正在连接，请等待当前操作完成。", "This host is connecting. Wait for the current operation to finish."],
+  ERR_HOST_DISCONNECTED: ["与主机的连接已断开。", "The host disconnected."],
+  ERR_HOST_NOT_FOUND: ["此 SSH 主机已被移除。", "This SSH host was removed."],
+  ERR_HOST_IDENTITY_CHANGED: ["远端 Glint 的主机身份已变化。请核对远端服务。", "The remote Glint host identity changed. Verify the remote service."],
+  ERR_UPDATE_TASKS_RUNNING: ["远端仍有运行中的任务或终端。请结束后再更新。", "The host still has running tasks or terminals. Finish them before updating."],
+  ERR_UPDATE_REQUIRED: ["连接前需要更新远端 Glint。", "Update Glint on the host before connecting."],
+  ERR_BOOTSTRAP_REQUIRED: ["连接前需要部署远端 Glint。", "Install Glint on the host before connecting."],
+  ERR_SSH_TUNNEL_LOST: ["无法建立 SSH 隧道。请检查服务器的 TCP 转发设置。", "Could not establish the SSH tunnel. Check the server’s TCP forwarding settings."],
+  ERR_SSH_FORWARD_DENIED: ["服务器拒绝了本地端口转发（AllowTcpForwarding）。请在 SSH 服务端开启 TCP 转发。", "The SSH server denied local port forwarding (AllowTcpForwarding). Enable TCP forwarding on the server."],
+  ERR_UNSUPPORTED_REMOTE_ARCH: ["远端架构没有可用的便携 Node。请在服务器上安装 Node。", "Portable Node is unavailable for this architecture. Install Node on the server."],
+  ERR_SSH_DEPLOYMENT: ["未能启动或更新远端 Glint。请检查远端目录的权限和可用空间。", "Could not start or update Glint on the host. Check directory permissions and available space."],
+};
+
+export function sshMessage(code, t) {
+  return t(...(messages[code] || ["无法完成 SSH 操作。", "Could not complete the SSH operation."]));
+}

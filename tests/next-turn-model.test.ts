@@ -11,6 +11,16 @@ test("model effort is recalled from this model's completed segment after other m
   assert.equal(lastModelSegment(segments, "codex", undefined, "/work", scope)?.id, "2");
 });
 
+test("a cross-provider draft retains the selected agent and is bound to its original segment", () => {
+  const task = { id: "task", hostId: "host", cwd: "/work" };
+  const segment = { id: "first", providerId: "codex", permissionMode: "workspace_auto" };
+  const choice = modelTarget(task, segment, "gemini", "high", "antigravity", "read_only");
+  assert.equal(choice.providerId, "antigravity");
+  assert.equal(choice.permissionMode, "read_only");
+  assert.ok(isCurrentTarget(choice, task, segment));
+  assert.equal(isCurrentTarget(choice, task, { ...segment, providerId: "opencode" }), false);
+});
+
 test("quick model switches require the same task, host, workspace, segment and execution scope", () => {
   const task = { id: "task", hostId: "host", cwd: "/work" };
   const previous = { id:"segment", providerId:"codex", modelId:"a", permissionMode:"read_only",
